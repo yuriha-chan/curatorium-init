@@ -1,0 +1,1 @@
+{"command":["python3","/curatorium/code/shell.py"],"endpoint":null,"instantiable":true,"kind":"service","name":"shell","network":false,"runtime":"python","shared":false,"workspace":{"context":{"context":"rw"},"workspace":{"attachment":"ro","workspace":"rw"}}}

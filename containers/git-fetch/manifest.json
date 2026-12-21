@@ -1,0 +1,1 @@
+{"command":["python3","/curatorium/code/git_fetch.py"],"endpoint":null,"kind":"service","name":"git-fetch","network":false,"runtime":"python","shared":false}
