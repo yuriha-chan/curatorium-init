@@ -1,1 +1,1 @@
-{"command":["python3","/curatorium/code/auth.py"],"endpoint":"auth","kind":"service","name":"auth","network":false,"runtime":"python","shared":false,"trace_connections":false}
+{"command":["python3","/curatorium/code/auth.py"],"endpoint":"auth","kind":"service","name":"auth","network":false,"runtime":"python","shared":false,"title":"auth","trace_connections":false}

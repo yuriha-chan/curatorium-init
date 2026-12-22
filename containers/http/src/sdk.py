@@ -110,20 +110,36 @@ def service(target, request, parent=None, *, on_frame=None, cancellation=None):
                 on_frame(response)
 
 
-def serve(handler, *, pass_socket=False):
-    while True:
-        try:
-            with socket_to() as (sock, reader):
-                write(sock, {"op": "accept"})
-                hello = read(reader)
-                result(hello)
+def serve(handler, *, pass_socket=False, concurrent=False):
+    def process(sock, reader, hello):
+        with sock, reader:
+            try:
                 request = read(reader)
                 try:
                     reply = handler(hello["source"], request, sock) if pass_socket else handler(hello["source"], request)
                 except Exception:
                     reply = {"error": "operation_failed"}
                 write(sock, reply)
+            except (OSError, ValueError, RuntimeError):
+                pass
+
+    while True:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        reader = None
+        try:
+            sock.connect(SOCKET)
+            reader = sock.makefile("rb")
+            write(sock, {"op": "accept"})
+            hello = read(reader)
+            result(hello)
+            if concurrent:
+                threading.Thread(target=process, args=(sock, reader, hello), daemon=True).start()
+            else:
+                process(sock, reader, hello)
         except (OSError, ValueError, RuntimeError):
+            if reader is not None:
+                reader.close()
+            sock.close()
             time.sleep(0.5)
 
 

@@ -2,7 +2,7 @@
 
 In a response, emit a fenced `widget` block containing JSON:
 ```widget
-{"path":"/shared/workspace/example.json","data":{"slope":2}}
+{"path":"/shared/conversation/1/workspace/example.json","data":{"slope":2}}
 ```
 Definition and optional WASM paths must be absolute /shared paths without
 directory or symlink traversal. Widgets reload after execution events and
@@ -14,14 +14,14 @@ A v2 definition contains:
 {
   "version":2,
   "state":[{"id":"slope","value":1},{"id":"y5","value":5}],
-  "wasm":"/shared/workspace/line.wasm",
+  "wasm":"/shared/conversation/1/workspace/line.wasm",
   "export":"compute",
   "writeback":["y5"],
   "layout":{"type":"column","children":[
     {"type":"range","id":"slope","label":"Slope","min":-2,"max":2,"step":0.1},
     {"type":"graph","label":"y = mx","xMin":0,"xMax":5,"yMin":-10,"yMax":10,
      "series":[{"color":"#2563eb","points":[{"x":0,"y":0},{"x":5,"y":{"ref":"y5"}}]}]},
-    {"type":"output","label":"y(5)","ref":"y5"}
+    {"type":"output","label":"y(5)","ref":"y5","format":".2f"}
   ]}
 }
 ```
@@ -38,7 +38,8 @@ fields documented below.
   3). Layout is provided by the application, not arbitrary CSS or HTML.
 - text: text (plain literal text).
 - number: id, label, numeric value if not in state; optional min/max/step.
-- range: id, label, numeric value if not in state, min/max/step.
+- range: id, label, numeric value if not in state, min/max/step; optional
+  format for the displayed value (same as output).
 - checkbox: id, label, initial number 0 or 1; writes 0 or 1.
 - color: id, label, initial packed RGB integer 0..16777215, changes write packed
   RGB. Native graphical color selection (a convenience input, not needed for
@@ -46,6 +47,13 @@ fields documented below.
   framebuffer component and WASM as shown below.
 - button: label and numeric action. Calls WASM with action as last argument.
 - output: label and ref (state) or index (zero-based WASM result index).
+  Optional format string changes only the displayed text, not numeric state,
+  WASM arguments or results. Omitted format uses ordinary numeric text.
+  Examples: ".2f" fixed decimal (3.14159 → 3.14), ".3g" significant digits
+  (3.14159 → 3.14), ".2e" scientific (314 → 3.14e+2), ".1%" percentage
+  (0.125 → 12.5%), "d" truncated decimal integer, "x"/"X" hexadecimal
+  (255 → ff/FF). The precision follows JavaScript Number formatting
+  (0–100 digits; 1–100 for significant digits).
 - graph: label, xMin/xMax/yMin/yMax and series array. Each series has points
   [{x:number or ref,y:number or ref},...] and optional color "#rrggbb".
 - canvas: same coordinate bounds. shapes array with type polygon, line or
@@ -139,7 +147,70 @@ For the line graph above, an example WAT is:
     f64.const 5
     f64.mul))
 ```
-Compile to .wasm with an installed compiler, e.g. wat2wasm if available.
+Compile with the initial Python runtime's WABT toolchain:
+```sh
+wat2wasm line.wat -o line.wasm
+```
+
+For more complex widgets the runtime also includes Clang/LLD, Rust/Cargo and
+the Rust standard library for `wasm32-unknown-unknown`. Use plain WASM,
+not WASI or wasm-bindgen; the browser still rejects every host import.
+A C module with a named compute function can be compiled without libc:
+```sh
+clang --target=wasm32-unknown-unknown -O2 -nostdlib \
+  -Wl,--no-entry -Wl,--export=compute -Wl,--export-memory widget.c -o widget.wasm
+```
+
+Rust supports ordinary String, format!, collections and UTF-8 handling.
+For example, a dynamic text view using the structured view ABI:
+```rust
+use std::cell::RefCell;
+
+thread_local! {
+    static VIEW: RefCell<String> = RefCell::new(String::new());
+}
+
+#[no_mangle]
+pub extern "C" fn compute(value: f64, _action: f64) {
+    VIEW.with(|view| {
+        *view.borrow_mut() =
+            format!(r#"{{"type":"text","text":"値: {value:.2}"}}"#);
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn view_offset() -> u32 {
+    VIEW.with(|view| view.borrow().as_ptr() as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn view_length() -> u32 {
+    VIEW.with(|view| view.borrow().len() as u32)
+}
+```
+```sh
+rustc --edition=2021 --target wasm32-unknown-unknown --crate-type cdylib \
+  -C panic=abort -C linker=wasm-ld -C link-arg=--export-memory \
+  -O widget.rs -o widget.wasm
+wasm-objdump -x widget.wasm
+```
+The generated module must have no imports and must export compute, memory,
+view_offset and view_length. Use the following view definition (the data is
+read as UTF-8 JSON, so escape arbitrary text correctly):
+```json
+{"version":2,"state":[{"id":"value","value":3.14159}],
+ "wasm":"/shared/conversation/1/workspace/widget.wasm",
+ "layout":{"type":"view","id":"result","offset":"view_offset","length":"view_length"}}
+```
+Cargo can use the same target with local dependencies. Use /data for Cargo
+home and target directories that require executable host build artifacts:
+```sh
+CARGO_HOME=/data/.cargo CARGO_TARGET_DIR=/data/target \
+  CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER=wasm-ld \
+  cargo build --release --target wasm32-unknown-unknown
+```
+Use a cdylib crate and panic=abort in the release profile. Copy the resulting
+WASM and definition to /shared/workspace.
 
 ## Examples
 
@@ -188,7 +259,7 @@ Path("novel.wat").write_text(f"""
 ```
 Compile the WAT and place novel.wasm and the definition in /shared/workspace:
 ```json
-{"version":2,"wasm":"/shared/workspace/novel.wasm",
+{"version":2,"wasm":"/shared/conversation/1/workspace/novel.wasm",
  "layout":{"type":"view","id":"scene","offset":"offset","length":"length"}}
 ```
 The view can coexist with framebuffers, plots, inputs and numeric outputs in
@@ -219,7 +290,7 @@ separate selected-color swatch. The pointer directly moves the crosshair.
 {
   "version":2,
   "state":[{"id":"x","value":0},{"id":"y","value":0},{"id":"pressed","value":0},{"id":"blue","value":128}],
-  "wasm":"/shared/workspace/color-picker.wasm",
+  "wasm":"/shared/conversation/1/workspace/color-picker.wasm",
   "layout":{"type":"column","children":[
     {"type":"framebuffer","id":"plane","label":"Color plane","width":256,"height":256,
      "offset":0,"pointer":{"x":"x","y":"y","pressed":"pressed"}},

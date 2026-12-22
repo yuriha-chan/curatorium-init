@@ -5,7 +5,7 @@ import signal
 import subprocess
 import time
 
-from sdk import serve
+from sdk import serve, rpc
 
 DEFAULT_TIMEOUT_SECONDS = 60
 
@@ -58,10 +58,10 @@ def execute(command, cwd, client=None, *, timeout_seconds=DEFAULT_TIMEOUT_SECOND
 
 
 def handle(source, request, client=None):
-    if source != "dialogue":
+    if source != "agent-manager":
         return {"error": "denied"}
     command = request.get("command")
-    if set(request) not in ({"op", "command"}, {"op", "command", "timeout_seconds"}) or request["op"] != "run" or not isinstance(command, str) or not command or "\x00" in command:
+    if not set(request) <= {"op", "command", "timeout_seconds", "title"} or request["op"] != "run" or not isinstance(command, str) or not command or "\x00" in command:
         return {"error": "invalid_command"}
     timeout = request.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     try:
@@ -70,7 +70,17 @@ def handle(source, request, client=None):
         valid_timeout = False
     if not valid_timeout:
         return {"error": "invalid_timeout"}
-    return {"ok": execute(command, "/data", client, timeout_seconds=timeout)}
+    title = request.get("title", "シェルを実行")
+    if not isinstance(title, str) or not title.strip():
+        return {"error": "invalid_title"}
+    event = rpc("activity", title=title, state="start").get("ok")
+    try:
+        outcome = execute(command, "/data", client, timeout_seconds=timeout)
+        rpc("activity", title=title, state="error" if outcome["stopped"] or outcome["exit_code"] else "done", parent=event)
+        return {"ok": outcome}
+    except Exception:
+        rpc("activity", title=title, state="error", parent=event)
+        raise
 
 
 if __name__ == "__main__":

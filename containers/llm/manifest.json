@@ -1,1 +1,1 @@
-{"command":["python3","/curatorium/code/llm.py"],"endpoint":null,"kind":"service","name":"llm","network":true,"runtime":"python","shared":false}
+{"command":["python3","/curatorium/code/llm.py"],"endpoint":null,"kind":"service","name":"llm","network":true,"runtime":"python","shared":false,"title":"LLM"}

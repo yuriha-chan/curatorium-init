@@ -1,0 +1,333 @@
+import json
+import os
+import secrets
+import threading
+from pathlib import Path
+
+import agent_tools
+import conversation
+import workspace
+from dialogue_tools import PROMPT, dialogue_turn
+from sdk import Cancellation, Cancelled, rpc, service, serve, write, cancel_on_disconnect
+
+IDENTITY = Path("/data/agent.json")
+RUN = Path("/data/run.json")
+LOCK = threading.Condition()
+SCOPE = None
+STATE = {"state":"idle", "active":None, "partial":"", "activity":"", "inbox":0, "seen":0}
+TOKEN = None
+REV = 0
+
+
+def save(path, value):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False))
+    os.replace(tmp, path)
+
+
+def update(**fields):
+    global REV
+    STATE.update(fields)
+    STATE["version"] = STATE.get("version",0)+1
+    save(RUN, STATE)
+    REV += 1
+    LOCK.notify_all()
+
+
+def valid_selection(selection, effort):
+    return (selection is None or (isinstance(selection, dict) and set(selection) == {"provider","model"}
+            and all(isinstance(v,str) and v for v in selection.values()))) and (
+            effort is None or effort in ("none","minimal","low","medium","high","xhigh"))
+
+
+def report(state, **fields):
+    try:
+        with LOCK:
+            version = STATE.get("version",0)
+            actual = STATE["state"]
+        return service("agent-manager", {"op":"report","state":actual,"version":version, **fields})
+    except (OSError, ValueError, RuntimeError):
+        return {"error":"manager_unavailable"}
+
+
+def subagents():
+    reply = service("agent-manager", {"op":"agents"})
+    if "error" in reply:
+        return ""
+    states = [f'{a["id"]}{a["state"][0]}' for a in reply["ok"]
+              if a["relation"] == "child" and a["state"] in ("running","waiting","creating")]
+    return "Subagents: " + " ".join(states) if states else ""
+
+
+def history():
+    cid = SCOPE["id"]
+    return {"messages":[e for e in conversation.history(cid) if e.get("role") in ("user","assistant","error")],
+            **conversation.preferences(cid), **{k:STATE.get(k) for k in ("active","activity","partial","state","question")}}
+
+
+def start_locked(request_id=None):
+    global TOKEN
+    TOKEN = Cancellation()
+    update(state="running", active=request_id or secrets.token_urlsafe(24), partial="", activity="思考中", waiting=None, question=None, error=None)
+    threading.Thread(target=run, args=(TOKEN,), daemon=True).start()
+
+
+def waiting_ready():
+    with LOCK:
+        if STATE["state"] != "waiting":
+            return
+        condition = STATE.get("waiting") or {}
+        active = STATE["active"]
+        if condition.get("kind") == "message":
+            ready = STATE["inbox"] > STATE["seen"]
+        elif condition.get("kind") == "answer":
+            ready = condition.get("id") in STATE.get("answers", [])
+        else:
+            ready = None
+    if ready is None:
+        reply = service("agent-manager", {"op":"agents"})
+        if "error" in reply:
+            return
+        children = {a["id"]:a["state"] for a in reply["ok"] if a["relation"] == "child"}
+        with LOCK:
+            completed = set(STATE.get("completed_children", []))
+        ready = all(i in completed and children.get(i) in ("idle","failed","cancelled") for i in condition.get("agents", []))
+    with LOCK:
+        if ready and STATE["state"] == "waiting" and STATE["active"] == active and STATE.get("waiting") == condition:
+            start_locked(active)
+
+
+def run(token):
+    cid = SCOPE["id"]
+    parent = None
+    outcome = None
+    error = None
+    try:
+        report("running")
+        parent = rpc("activity", title="対話への応答を作成", state="start").get("ok")
+        prefs = conversation.preferences(cid)
+        route = service("llm", {"op":"resolve_model","selection":prefs["selection"]}, parent=parent, cancellation=token)
+        if "error" in route:
+            error = route["error"]
+        else:
+            route = route["ok"]
+            config = rpc("design_context").get("ok", {})
+            def read_inputs():
+                with LOCK:
+                    update(seen=STATE["inbox"])
+                    return conversation.inputs(cid, route, PROMPT, {**config,"agent_scope":SCOPE}, subagents)
+            def emit(frame):
+                token.check()
+                with LOCK:
+                    if frame["event"] == "activity":
+                        update(activity=frame["title"])
+                    elif frame["event"] == "text":
+                        update(partial=frame["text"])
+                    elif frame["event"] == "delta":
+                        update(partial=STATE["partial"] + frame["text"])
+                    elif frame["event"] == "usage":
+                        update(usage=frame["usage"])
+            outcome = dialogue_turn(read_inputs, route, config, parent, str(cid), effort=prefs["effort"], emit=emit,
+                                    cancellation=token, on_event=lambda e:conversation.append(cid,e),
+                                    on_usage=lambda value:conversation.usage(cid,value),
+                                    extra_tools=agent_tools.TOOLS, dispatch=agent_tools.dispatch)
+            error = outcome.get("error")
+    except Cancelled:
+        error = "generation_cancelled"
+    except (OSError, ValueError) as exc:
+        error = "generation_cancelled" if token.cancelled else "context_or_file_failed"
+        detail = str(exc)
+    except Exception:
+        error = "generation_cancelled" if token.cancelled else "completion_failed"
+    wait = outcome.get("waiting") if outcome and not error else None
+    result = None
+    continuing = False
+    with LOCK:
+        if token.cancelled:
+            error = "generation_cancelled"
+            wait = None
+        if wait:
+            update(state="waiting", activity="回答待ち" if wait["kind"] == "answer" else "メッセージ待ち",
+                   waiting=wait, question=wait.get("question"), partial="")
+        else:
+            if error:
+                if STATE["partial"]:
+                    conversation.append(cid, {"role":"assistant","content":STATE["partial"]})
+                conversation.append(cid, {"role":"error","content":error, **({"detail":detail} if "detail" in locals() else {})})
+                result = {"error":error, **({"detail":detail} if "detail" in locals() else {})}
+            else:
+                result = {"ok": {"text":outcome["ok"]["text"], "usage":conversation.preferences(cid)["usage"],
+                                  "proposal_ids":outcome["ok"].get("proposal_ids", [])}}
+            if not error and STATE["inbox"] > STATE["seen"]:
+                start_locked(STATE["active"])
+                continuing = True
+            else:
+                update(state="failed" if error and error != "generation_cancelled" else "cancelled" if error else "idle",
+                       last_id=STATE["active"], result=result, active=None, activity="", partial="", waiting=None, question=None)
+    try:
+        rpc("activity", title="メッセージ待ち" if wait else "応答を完了" if not error else "応答を中断", state="error" if error else "done", parent=parent)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    if continuing:
+        return
+    if wait:
+        report("waiting")
+        waiting_ready()
+    else:
+        report(STATE["state"], result=result)
+
+
+def watch(request, client):
+    generation = request.get("request_id")
+    previous = None
+    token = Cancellation()
+    def disconnected():
+        cancel_on_disconnect(client,token)
+        with LOCK:
+            LOCK.notify_all()
+    threading.Thread(target=disconnected,daemon=True).start()
+    while not token.cancelled:
+        with LOCK:
+            if token.cancelled:
+                break
+            if STATE.get("active") != generation:
+                if STATE.get("last_id") == generation:
+                    return STATE["result"]
+                return {"error":"generation_not_active"}
+            snapshot = (STATE["partial"], STATE["activity"], STATE.get("usage"), STATE["state"], STATE.get("question"))
+            if snapshot == previous:
+                LOCK.wait()
+                continue
+            previous = snapshot
+        for frame in ({"event":"text","text":snapshot[0]}, {"event":"activity","title":snapshot[1]},
+                      {"event":"usage","usage":snapshot[2]}, {"event":"state","state":snapshot[3],"question":snapshot[4]}):
+            write(client, frame)
+    return {"error":"watch_disconnected"}
+
+
+def deliver(request):
+    kind, text, sender = request.get("kind"), request.get("text"), request.get("sender")
+    if not isinstance(text,str) or kind not in ("message","question","answer","result","task","steer"):
+        return {"error":"invalid_message"}
+    with LOCK:
+        prefix = f"[{sender if sender is not None else 'user'} / {kind}]"
+        if request.get("question_id"):
+            prefix += f" question={request['question_id']}"
+        if request.get("options"):
+            text += "\n" + json.dumps(request["options"], ensure_ascii=False)
+        delivery_id = request.get("delivery_id")
+        if type(delivery_id) is not int:
+            return {"error":"invalid_message"}
+        # The mailbox is ordered, so one persistent high-water mark suffices.
+        if delivery_id <= STATE.get("last_delivery",0):
+            return {"ok":True}
+        if not any(e.get("delivery_id") == delivery_id for e in conversation.history(SCOPE["id"])):
+            conversation.append(SCOPE["id"], {"role":"user", "content":prefix+"\n"+text,"delivery_id":delivery_id})
+        answers = list(STATE.get("answers", []))
+        if kind == "answer":
+            answers.append(request.get("question_id"))
+        completed = set(STATE.get("completed_children", []))
+        if kind == "result" and type(sender) is int:
+            completed.add(sender)
+        update(inbox=STATE["inbox"]+1, answers=answers,last_delivery=delivery_id,completed_children=sorted(completed))
+        if not STATE["active"] and kind in ("task","steer","message","question"):
+            start_locked()
+            return {"ok":True}
+    waiting_ready()
+    return {"ok":True}
+
+
+def handle(source, request, client=None):
+    global SCOPE, STATE
+    if source["type"] != "agent-manager" or source["instance"] != "default":
+        return {"error":"denied"}
+    op = request.get("op")
+    if op == "initialize":
+        with LOCK:
+            scope = request["scope"]
+            if not valid_selection(request.get("selection"),request.get("effort")):
+                return {"error":"invalid_model"}
+            if SCOPE is not None:
+                return {"ok":True} if SCOPE == scope else {"error":"already_initialized"}
+            conversation.create(scope["id"], events=request.get("events", []))
+            conversation.configure(scope["id"], request.get("selection"), request.get("effort"))
+            save(IDENTITY, scope)
+            SCOPE = scope
+            update(state="idle")
+        return {"ok":True}
+    if SCOPE is None:
+        return {"error":"agent_not_initialized"}
+    cid = SCOPE["id"]
+    if op == "history":
+        with LOCK:
+            return {"ok":history()}
+    if op == "export_history":
+        with LOCK:
+            return {"ok":{"events":conversation.history(cid), **conversation.preferences(cid)}}
+    if op == "conversation_settings":
+        selection, effort = request.get("selection"), request.get("effort")
+        if not valid_selection(selection, effort):
+            return {"error":"invalid_model"}
+        conversation.configure(cid, selection, effort)
+        return {"ok":True}
+    if op == "clear_history":
+        with LOCK:
+            if STATE["active"]:
+                return {"error":"conversation_busy"}
+            conversation.clear(cid)
+            workspace.write_file(conversation.context_path(cid), SCOPE["default_context"].encode())
+        return {"ok":True}
+    if op == "submit":
+        with LOCK:
+            if STATE["active"]:
+                return {"error":"conversation_busy"}
+            text = request.get("text")
+            if not isinstance(text,str) or not text.strip():
+                return {"error":"invalid_text"}
+            prefs = conversation.preferences(cid)
+            selection, effort = request.get("selection",prefs["selection"]), request.get("effort",prefs["effort"])
+            if not valid_selection(selection, effort):
+                return {"error":"invalid_model"}
+            generation = request.get("request_id") or secrets.token_urlsafe(24)
+            if not isinstance(generation,str):
+                return {"error":"invalid_request"}
+            conversation.configure(cid,selection,effort)
+            conversation.append(cid,{"role":"user","content":text})
+            start_locked(generation)
+        return {"ok":generation}
+    if op == "watch" and client is not None:
+        return watch(request, client)
+    if op == "deliver":
+        return deliver(request)
+    if op == "cancel":
+        with LOCK:
+            if not STATE["active"] or (request.get("request_id") and STATE["active"] != request["request_id"]):
+                return {"error":"generation_not_active"}
+            if STATE["state"] == "running":
+                TOKEN.cancel()
+                return {"ok":True}
+            conversation.append(cid, {"role":"error","content":"generation_cancelled"})
+            update(state="cancelled", last_id=STATE["active"], result={"error":"generation_cancelled"},
+                   active=None, waiting=None, question=None, activity="", partial="")
+        report("cancelled", result={"error":"generation_cancelled"})
+        return {"ok":True}
+    return {"error":"unknown_operation"}
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if IDENTITY.exists():
+        SCOPE = json.loads(IDENTITY.read_text())
+        if RUN.exists():
+            STATE = json.loads(RUN.read_text())
+        if STATE["state"] == "running":
+            with LOCK:
+                if STATE.get("partial"):
+                    conversation.append(SCOPE["id"], {"role":"assistant","content":STATE["partial"]})
+                conversation.append(SCOPE["id"], {"role":"error","content":"generation_interrupted"})
+                update(state="failed",last_id=STATE["active"],result={"error":"generation_interrupted"}, active=None,activity="",partial="")
+        if STATE["state"] == "waiting":
+            threading.Thread(target=waiting_ready, daemon=True).start()
+        else:
+            threading.Thread(target=report,args=(STATE["state"],), daemon=True).start()
+    serve(handle, pass_socket=True, concurrent=True)

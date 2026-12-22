@@ -1,1 +1,1 @@
-{"command":["python3","/curatorium/code/dialogue.py"],"endpoint":"user","kind":"task","name":"dialogue","network":false,"runtime":"python","shared":false,"workspace":{"default":{"":"rw"}}}
+{"command":["python3","/curatorium/code/dialogue.py"],"endpoint":"user","kind":"task","name":"dialogue","network":false,"runtime":"python","shared":false,"title":"Dialogue"}

@@ -1,1 +1,1 @@
-{"command":["python3","/curatorium/code/decider.py"],"endpoint":null,"kind":"task","name":"decider","network":false,"runtime":"python","shared":false}
+{"command":["python3","/curatorium/code/decider.py"],"endpoint":null,"kind":"task","name":"decider","network":false,"runtime":"python","shared":false,"title":"decider"}

@@ -67,6 +67,18 @@ def write_file(path, contents):
             except FileNotFoundError:
                 pass
 
+def initialize_file(path, contents):
+    parent, name = file_path(path)
+    with directory(parent, create=True) as fd:
+        try:
+            file = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        except FileExistsError:
+            # Do not replace content created by another agent.
+            read_file(path)
+            return
+        with os.fdopen(file, "wb") as stream:
+            stream.write(contents)
+
 
 def list_files(path):
     with directory(path) as fd:

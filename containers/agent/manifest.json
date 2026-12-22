@@ -1,0 +1,1 @@
+{"command":["python3","/curatorium/code/agent.py"],"endpoint":null,"instantiable":true,"kind":"service","name":"agent","network":false,"runtime":"python","shared":false,"title":"Agent","workspace_allocatable":{"attachment":"ro","context/common":"rw","conversation":"rw","project":"rw"}}

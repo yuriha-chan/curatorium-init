@@ -7,6 +7,7 @@ import re
 import os
 import secrets
 import time
+import threading
 import uuid
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit, parse_qs, urljoin
@@ -27,6 +28,7 @@ GO_CONSOLE = "https://opencode.ai/console"
 GO_DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 pending = None
 go_pending = None
+CREDENTIAL_LOCK = threading.RLock()
 
 
 def read_file(name):
@@ -789,27 +791,28 @@ def infer(provider, model, source, messages, tools=None, allow_tools=True, crede
             payload["reasoning"] = {"effort": effort}
         else:
             payload["reasoning_effort"] = effort
-    if provider == "chatgpt":
-        if protocol != "responses":
-            raise InferenceError("protocol_not_supported")
-        url = RESOURCE + "/responses"
-        headers = {**bearer(chatgpt_access()), "Content-Type": "application/json"}
-    elif provider == "opencode-go":
-        record = go_access()
-        if conversation is not None:
-            session = "ses_" + hashlib.sha256((source + ":" + conversation).encode()).hexdigest()[:32]
+    with CREDENTIAL_LOCK:
+        if provider == "chatgpt":
+            if protocol != "responses":
+                raise InferenceError("protocol_not_supported")
+            url = RESOURCE + "/responses"
+            headers = {**bearer(chatgpt_access()), "Content-Type": "application/json"}
+        elif provider == "opencode-go":
+            record = go_access()
+            if conversation is not None:
+                session = "ses_" + hashlib.sha256((source + ":" + conversation).encode()).hexdigest()[:32]
+            else:
+                if source not in record["sessions"]:
+                    record["sessions"][source] = "ses_" + uuid.uuid4().hex
+                    save_file("opencode-go.json", record)
+                session = record["sessions"][source]
+            headers = {**go_headers(record), "Content-Type": "application/json", "User-Agent": "Curatorium", "x-opencode-session": session}
+            url = endpoint_for(GO + "/openai/v1/chat/completions", protocol)
+        elif provider == "compatible" and credential:
+            headers = {**bearer(credential["token"]), "Content-Type": "application/json"}
+            url = endpoint_for(credential["endpoint"], protocol)
         else:
-            if source not in record["sessions"]:
-                record["sessions"][source] = "ses_" + uuid.uuid4().hex
-                save_file("opencode-go.json", record)
-            session = record["sessions"][source]
-        headers = {**go_headers(record), "Content-Type": "application/json", "User-Agent": "Curatorium", "x-opencode-session": session}
-        url = endpoint_for(GO + "/openai/v1/chat/completions", protocol)
-    elif provider == "compatible" and credential:
-        headers = {**bearer(credential["token"]), "Content-Type": "application/json"}
-        url = endpoint_for(credential["endpoint"], protocol)
-    else:
-        raise InferenceError("unknown_provider")
+            raise InferenceError("unknown_provider")
     try:
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
     except (ValueError, UnicodeError):
@@ -840,8 +843,11 @@ def infer(provider, model, source, messages, tools=None, allow_tools=True, crede
     except (OSError, ValueError, http.client.HTTPException):
         raise InferenceError("provider_unreachable") from None
     if provider == "opencode-go" and status == 401 and record.get("method") == "oauth":
-        record["reauth_required"] = True
-        save_file("opencode-go.json", record)
+        with CREDENTIAL_LOCK:
+            current = read_file("opencode-go.json")
+            if current and current.get("access_token") == record.get("access_token"):
+                current["reauth_required"] = True
+                save_file("opencode-go.json", current)
         raise GoAuthError("go_reauthentication_required")
     if not 200 <= status < 300:
         raise InferenceError("provider_request_failed", status)

@@ -12,7 +12,7 @@ import workspace
 DATABASE = Path("/data/conversations.sqlite3")
 IMAGE_CANDIDATE = re.compile(r"!\[")
 RANGE = re.compile(r"!messages\[([1-9][0-9]*)(?:-([1-9][0-9]*)?)?\]")
-DEFAULT_CONTEXT = "@/shared/context/AGENTS.md\n!messages[1-]\n!contextUsage\n"
+DEFAULT_CONTEXT = "@/shared/context/common/AGENTS.md\n!messages[1-]\n!runningSubagents\n!contextUsage\n"
 
 
 @contextmanager
@@ -28,17 +28,23 @@ def database():
 
 
 def context_path(cid):
-    return f"context/conversations/{cid}/context.txt"
+    return f"conversation/{cid}/context/context.txt"
 
 
-def create():
-    try:
-        workspace.read_file("context/AGENTS.md")
-    except FileNotFoundError:
-        workspace.write_file("context/AGENTS.md", b"")
+def create(cid=None, *, initial=None, events=()):
     with database() as db:
-        cid = db.execute("INSERT INTO conversations DEFAULT VALUES").lastrowid
-        workspace.write_file(context_path(cid), DEFAULT_CONTEXT.encode())
+        if cid is None:
+            cid = db.execute("INSERT INTO conversations DEFAULT VALUES").lastrowid
+        elif not db.execute("INSERT OR IGNORE INTO conversations(id) VALUES(?)", (cid,)).rowcount:
+            return cid
+        for event in events:
+            mid = event["id"]
+            record = {k: v for k, v in event.items() if k not in ("id", "reasoning", "native_call", "model")}
+            db.execute("INSERT INTO messages VALUES(?,?,?)", (cid, mid, json.dumps(record, ensure_ascii=False)))
+        if events:
+            db.execute("UPDATE conversations SET next_id=? WHERE id=?", (max(e["id"] for e in events)+1, cid))
+    if initial is not None:
+        workspace.write_file(context_path(cid), initial.encode())
     return cid
 
 
@@ -214,7 +220,7 @@ def message_items(event, route):
     return [{"role": role, "content": content(event["content"], images=role == "user", prefix=f"[message {event['id']}]\n")}]
 
 
-def inputs(cid, route, prompt, configuration):
+def inputs(cid, route, prompt, configuration, running_subagents=None):
     events = history(cid)
     prefs = preferences(cid)
     definition = workspace.read_file(context_path(cid)).decode("utf-8")
@@ -225,8 +231,9 @@ def inputs(cid, route, prompt, configuration):
         line = raw.strip()
         if not line:
             continue
-        if line.startswith("@/shared/"):
-            text = workspace.read_file(line.removeprefix("@/shared/")).decode("utf-8")
+        if line.startswith(("@/shared/", "@./")):
+            path = line.removeprefix("@/shared/") if line.startswith("@/shared/") else f"conversation/{cid}/context/" + line[3:]
+            text = workspace.read_file(path).decode("utf-8")
             if text:
                 items.append({"role": "user", "content": content(text)})
         elif match := RANGE.fullmatch(line):
@@ -237,6 +244,10 @@ def inputs(cid, route, prompt, configuration):
             for event in events:
                 if event["id"] >= first and (last is None or event["id"] <= last):
                     items.extend(message_items(event, route))
+        elif line == "!runningSubagents":
+            value = running_subagents() if running_subagents else ""
+            if value:
+                items.append({"role": "user", "content": value})
         elif line == "!contextUsage":
             items.append({"role": "user", "content": json.dumps({"contextUsage": prefs["usage"]}, ensure_ascii=False)})
         else:

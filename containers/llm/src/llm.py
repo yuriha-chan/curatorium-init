@@ -21,6 +21,10 @@ def read_credential():
         return None
 
 
+def model_authority(source):
+    return source in ("root", "dialogue") or source.startswith("agent/")
+
+
 def handle(source, request, client=None):
     try:
         if client is not None and request.get("op") == "responses" and request.get("stream") is True:
@@ -28,7 +32,10 @@ def handle(source, request, client=None):
             threading.Thread(target=cancel_on_disconnect, args=(client, cancellation), daemon=True).start()
             return inference_operation(source, request, on_text=lambda delta: write(client, {"event": "delta", "text": delta}),
                                        cancellation=cancellation)
-        return operation(source, request)
+        if request.get("op") in ("responses", "chat_completions"):
+            return operation(source, request)
+        with providers.CREDENTIAL_LOCK:
+            return operation(source, request)
     except providers.ChatGPTAuthError as error:
         reply = {"error": str(error)}
         if error.status is not None:
@@ -160,7 +167,7 @@ def resolve_model(source, selection):
             raise providers.InferenceError("credential_not_configured")
         route = configured_route(route["provider"], route["model"])
     else:
-        if source not in ("root", "dialogue"):
+        if not model_authority(source):
             raise providers.InferenceError("denied")
         if not isinstance(selection, dict) or set(selection) != {"provider", "model"}:
             raise providers.InferenceError("invalid_model")
@@ -229,14 +236,15 @@ def inference_operation(source, request, *, on_text=None, cancellation=None):
     tools = request.get("tools")
     if tools is not None and not valid_tools(tools):
         return {"error": "invalid_tools"}
-    if "route" in request:
-        if source not in ("root", "dialogue"):
-            return {"error": "denied"}
-        route = pinned_route(request["route"])
-    else:
-        route = selected_route()
-        if not route:
-            return {"error": "credential_not_configured"}
+    with providers.CREDENTIAL_LOCK:
+        if "route" in request:
+            if not model_authority(source):
+                return {"error": "denied"}
+            route = pinned_route(request["route"])
+        else:
+            route = selected_route()
+            if not route:
+                return {"error": "credential_not_configured"}
     options = {}
     if effort is not None:
         options["effort"] = effort
@@ -251,11 +259,11 @@ def operation(source, request):
     if op in ("responses", "chat_completions"):
         return inference_operation(source, request)
     if op == "resolve_model":
-        if source not in ("root", "dialogue"):
+        if not model_authority(source):
             return {"error": "denied"}
         return {"ok": resolve_model(source, request.get("selection"))}
     if op == "available_models":
-        if source not in ("root", "dialogue"):
+        if not model_authority(source):
             return {"error": "denied"}
         return {"ok": available_models()}
     if op in ("provider_status", "provider_models", "provider_select", "provider_disconnect", "go_connect", "go_oauth_begin", "go_oauth_poll", "go_oauth_cancel", "oauth_begin", "oauth_finish"):
@@ -343,7 +351,9 @@ if __name__ == "__main__":
     os.umask(0o077)
     def serve_instance(identity, request, client):
         source = identity["type"]
-        if source not in ("root", "dialogue"):
+        if source == "agent":
+            source = "/".join((source, identity["instance"]))
+        elif not model_authority(source):
             source = "/".join((source, identity["instance"], identity["id"]))
         return handle(source, request, client)
-    serve(serve_instance, pass_socket=True)
+    serve(serve_instance, pass_socket=True, concurrent=True)
