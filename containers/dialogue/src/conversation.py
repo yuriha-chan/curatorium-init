@@ -5,10 +5,12 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+from markdown_it import MarkdownIt
+
 import workspace
 
 DATABASE = Path("/data/conversations.sqlite3")
-IMAGE = re.compile(r"!\[[^\]\n]*\]\((/shared/[^)\n]+)\)")
+IMAGE_CANDIDATE = re.compile(r"!\[")
 RANGE = re.compile(r"!messages\[([1-9][0-9]*)(?:-([1-9][0-9]*)?)?\]")
 DEFAULT_CONTEXT = "@/shared/context/AGENTS.md\n!messages[1-]\n!contextUsage\n"
 
@@ -89,6 +91,54 @@ def clear(cid):
         workspace.write_file(context_path(cid), DEFAULT_CONTEXT.encode())
 
 
+class WorkspaceMarkdown(MarkdownIt):
+    def normalizeLink(self, url):
+        # Destinations denote literal shared filesystem paths, not network URLs.
+        # In particular, uploads may deliberately have percent-encoded names.
+        return url
+
+
+MARKDOWN = WorkspaceMarkdown("commonmark")
+
+
+def image_references(text):
+    # The regexp is only a cheap prefilter; the Markdown parser decides whether
+    # a candidate is an image, including reference-style links and escaped text.
+    if not IMAGE_CANDIDATE.search(text):
+        return
+    for token in MARKDOWN.parse(text):
+        for child in token.children or ():
+            if child.type == "image":
+                path = child.attrGet("src")
+                if isinstance(path, str) and path.startswith("/shared/"):
+                    yield path
+
+
+def tool_image_references(payload):
+    if not IMAGE_CANDIDATE.search(payload):
+        return
+    # Tool results are serialized JSON. Decode complete values before parsing
+    # Markdown, so escaped newlines do not turn fenced code into plain text.
+    # A truncated JSON preview cannot reliably establish a Markdown embedding.
+    try:
+        value = json.loads(payload)
+    except json.JSONDecodeError:
+        return
+
+    def texts(node):
+        if isinstance(node, str):
+            yield node
+        elif isinstance(node, dict):
+            for child in node.values():
+                yield from texts(child)
+        elif isinstance(node, list):
+            for child in node:
+                yield from texts(child)
+
+    for text in texts(value):
+        yield from image_references(text)
+
+
 def image_part(path):
     data = workspace.read_file(path.removeprefix("/shared/"))
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -104,13 +154,30 @@ def image_part(path):
     return {"type": "input_image", "image_url": f"data:{mime};base64," + base64.b64encode(data).decode("ascii")}
 
 
-def content(text, images=True):
-    if not images or not IMAGE.search(text):
-        return text
-    parts = [{"type": "input_text", "text": text}]
-    for match in IMAGE.finditer(text):
-        parts.append(image_part(match[1]))
-    return parts
+def read_images(references):
+    pictures, errors = [], []
+    for path in references:
+        try:
+            pictures.append(image_part(path))
+            continue
+        except FileNotFoundError:
+            reason = "file not found"
+        except OSError:
+            reason = "cannot read file"
+        except ValueError as exc:
+            reason = "unsupported image format" if str(exc) == "unsupported_input_image" else "invalid image path or file"
+        errors.append(f"[Image read failed: {json.dumps(path, ensure_ascii=False)} ({reason})]")
+    return pictures, errors
+
+
+def content(text, images=True, prefix=""):
+    if not images:
+        return prefix + text
+    pictures, errors = read_images(image_references(text))
+    text = prefix + text
+    if errors:
+        text += "\n" + "\n".join(errors)
+    return [{"type": "input_text", "text": text}, *pictures] if pictures else text
 
 
 def tool_items(event, route):
@@ -129,9 +196,12 @@ def tool_items(event, route):
         items.append({"type": "function_call_output", "call_id": call_id, "output": event["result"]})
     # Responses function outputs remain text; give the model associated image
     # data as a user message rather than polluting the textual result budget.
-    pictures = [image_part(match[1]) for match in IMAGE.finditer(event["result"])]
-    if pictures:
-        items.append({"role": "user", "content": [{"type": "input_text", "text": "Images referenced by the preceding tool result."}, *pictures]})
+    pictures, errors = read_images(tool_image_references(event["result"]))
+    if pictures or errors:
+        text = "Image references in the preceding tool result."
+        if errors:
+            text += "\n" + "\n".join(errors)
+        items.append({"role": "user", "content": [{"type": "input_text", "text": text}, *pictures]})
     return items
 
 
@@ -141,7 +211,7 @@ def message_items(event, route):
     role = event["role"]
     if role == "error":
         return [{"role": "user", "content": f"[message {event['id']}] Execution error: " + event["content"] + ((" — " + event["detail"]) if event.get("detail") else "")}]
-    return [{"role": role, "content": content(f"[message {event['id']}]\n" + event["content"], images=role == "user")}]
+    return [{"role": role, "content": content(event["content"], images=role == "user", prefix=f"[message {event['id']}]\n")}]
 
 
 def inputs(cid, route, prompt, configuration):

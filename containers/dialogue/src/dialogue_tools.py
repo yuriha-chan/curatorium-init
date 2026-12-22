@@ -20,10 +20,11 @@ Each line is @/shared/<text file>, !messages[ID-ID], !messages[ID-], !messages[I
 The file is reloaded before every LLM call. Create immutable summary files first, then atomically
 replace the context definition (write a sibling temporary file then rename). Keep the current
 request and recent tool history in an open message range. Use shell(instance="context") to write.
-Use Markdown image references ![description](/shared/path.png) for shared raster image inputs,
-including in tool output. Use fenced mermaid diagrams, or fenced widget JSON with
+Use Markdown image references (for example, `![description](/shared/path/to/image.png)`) for shared raster image inputs,
+including in tool output; use the actual existing shared file path. Use fenced mermaid diagrams, or fenced widget JSON with
 {"path":"/shared/workspace/widget.json","data":{...}} to display a shared widget definition.
-Use it for artifacts and code files. Definition tool export writes source files and manifest there.
+Call widget_spec before designing a custom widget; it describes supported components, the WASM ABI and examples.
+Use /shared for artifacts and code files. Definition tool export writes source files and manifest there.
 For define changes you can supply manifest_file (relative to /shared) instead of manifest, or
 file_sources mapping manifest filenames to paths relative to /shared; the contents become a snapshot
 in the proposal. For builds, containerfile_source and context_sources similarly materialize approved UTF-8 text from /shared. Tell the user shared workspace artifact paths, not private /data paths.
@@ -84,6 +85,7 @@ describe them and wait for the user to approve and continue. Do not output tool 
 
 
 TOOLS = [
+    {"name":"widget_spec","description":"Read the custom widget component and isolated WebAssembly ABI specification before creating widgets.","parameters":{"type":"object","properties":{},"additionalProperties":False}},
     {"name": "shell", "description": "Run a POSIX shell command in the isolated shell container, with persistent /data. Use it to design and test scripts, not to install or manage containers. Provide a task-specific title for the user-visible execution event. Set timeout_seconds when the command requires a different execution deadline; omit it to use the shell service default.",
      "parameters": {"type": "object", "properties": {"command": {"type": "string"},
                     "instance": {"type": "string", "description": "Logical shell instance; omission uses workspace. Use context for context management."},
@@ -128,6 +130,8 @@ INSTANCE_TOOLS = [
 
 def call_tool(tool, args, context, parent, cancellation=None):
     options = {"cancellation": cancellation} if cancellation else {}
+    if tool == "widget_spec" and not args:
+        return {"ok": Path(__file__).with_name("widget_spec.md").read_text(encoding="utf-8")}
     if tool == "shell" and set(args) <= {"command", "title", "timeout_seconds", "instance"} and isinstance(args.get("command"), str):
         if "title" in args and (not isinstance(args["title"], str) or not args["title"].strip()):
             return {"error": "invalid_tool_arguments"}
