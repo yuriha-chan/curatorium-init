@@ -70,7 +70,7 @@ def source_agent(identity):
 
 
 def is_dialogue(identity):
-    return identity["type"] == "dialogue" and identity["instance"] == "default"
+    return identity["type"] == "dialogue" and identity["instance"] == "default" and "admin" in identity.get("scope", [])
 
 
 def public(row):
@@ -528,7 +528,7 @@ def handle(source, request, client=None):
     try:
         if is_dialogue(source):
             return user_operation(request,client)
-        owner = source_agent(source)
+        owner = source_agent(source) if "basic" in source.get("scope", []) else None
         if owner is None:
             return {"error":"denied"}
         return agent_operation(owner,request,client)

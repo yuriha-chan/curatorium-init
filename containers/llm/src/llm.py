@@ -12,6 +12,11 @@ import providers
 
 CREDENTIAL = Path("/data/credential.json")
 MODEL_ROUTES = {}
+ADMIN_OPERATIONS = frozenset((
+    "provider_status", "provider_models", "provider_select", "provider_disconnect",
+    "go_connect", "go_oauth_begin", "go_oauth_poll", "go_oauth_cancel",
+    "oauth_begin", "oauth_finish", "credential_set", "credential_delete", "credential_status", "credential_check",
+))
 
 
 def read_credential():
@@ -25,7 +30,10 @@ def model_authority(source):
     return source in ("root", "dialogue") or source.startswith("agent/")
 
 
-def handle(source, request, client=None):
+def handle(source, request, client=None, *, scopes=("basic",)):
+    required = "admin" if request.get("op") in ADMIN_OPERATIONS else "basic"
+    if required not in scopes:
+        return {"error": "denied"}
     try:
         if client is not None and request.get("op") == "responses" and request.get("stream") is True:
             cancellation = Cancellation()
@@ -51,7 +59,7 @@ def handle(source, request, client=None):
     except providers.GoAuthError as error:
         return {"error": str(error)}
     except OSError:
-        if source == "root" and request.get("op") in ("oauth_begin", "oauth_finish"):
+        if required == "admin" and request.get("op") in ("oauth_begin", "oauth_finish"):
             return {"error": "chatgpt_storage_failed"}
         return {"error": "provider_unreachable"}
     except Cancelled:
@@ -267,8 +275,6 @@ def operation(source, request):
             return {"error": "denied"}
         return {"ok": available_models()}
     if op in ("provider_status", "provider_models", "provider_select", "provider_disconnect", "go_connect", "go_oauth_begin", "go_oauth_poll", "go_oauth_cancel", "oauth_begin", "oauth_finish"):
-        if source != "root":
-            return {"error": "denied"}
         if op == "provider_status":
             return {"ok": providers.status()}
         if op == "provider_models":
@@ -306,8 +312,6 @@ def operation(source, request):
             (Path("/data") / "active-provider.json").unlink(missing_ok=True)
         return {"ok": value}
     if op in ("credential_set", "credential_delete", "credential_status", "credential_check"):
-        if source != "root":
-            return {"error": "denied"}
         if op == "credential_check":
             response = handle(source, {"op": "complete", "messages": [{"role": "user", "content": "Reply OK."}]})
             return {"ok": {"connected": True}} if "ok" in response else response
@@ -355,5 +359,5 @@ if __name__ == "__main__":
             source = "/".join((source, identity["instance"]))
         elif not model_authority(source):
             source = "/".join((source, identity["instance"], identity["id"]))
-        return handle(source, request, client)
+        return handle(source, request, client, scopes=identity.get("scope", []))
     serve(serve_instance, pass_socket=True, concurrent=True)

@@ -21,7 +21,8 @@ def valid_consumers(consumers):
 def handle(source, request):
     import json
     op, name = request.get("op"), request.get("name")
-    admin = source.get("type") == "root" and source.get("instance") == "default"
+    scopes = source.get("scope", [])
+    admin = "admin" in scopes
     try:
         with sqlite3.connect(DATABASE) as db:
             db.execute("CREATE TABLE IF NOT EXISTS secrets(name TEXT PRIMARY KEY, value TEXT NOT NULL, consumers TEXT NOT NULL)")
@@ -39,7 +40,7 @@ def handle(source, request):
             if op == "delete" and admin:
                 db.execute("DELETE FROM secrets WHERE name=?", (name,))
                 return {"ok": True}
-            if op == "get" and not admin:
+            if op == "get" and "basic" in scopes:
                 entry = db.execute("SELECT value,consumers FROM secrets WHERE name=?", (name,)).fetchone()
                 if entry and any(c["type"] == source["type"] and ("instance" not in c or c["instance"] == source["instance"]) for c in json.loads(entry[1])):
                     return {"ok": entry[0]}

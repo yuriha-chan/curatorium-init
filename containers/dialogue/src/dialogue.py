@@ -23,10 +23,9 @@ def watch(request, client):
 
 
 def handle(request, client=None):
-    try:
-        authenticate(request)
-    except (RuntimeError, OSError, ValueError):
-        return {"error":"session_required"}
+    authorization = authenticate(request)
+    if "error" in authorization:
+        return authorization
     op = request.get("op")
     if op == "events_read":
         return rpc("events_read", before=request.get("before"), limit=request.get("limit"))

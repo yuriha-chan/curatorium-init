@@ -1,1 +1,1 @@
-{"command":["python3","/curatorium/code/agent_manager.py"],"endpoint":null,"kind":"service","name":"agent-manager","network":false,"runtime":"python","shared":false,"title":"Agent Manager","workspace":{"default":{"":"rw"}}}
+{"command":["python3","/curatorium/code/agent_manager.py"],"endpoint":null,"kind":"service","name":"agent-manager","network":false,"runtime":"python","scopes":["basic","admin"],"shared":false,"title":"Agent Manager","workspace":{"default":{"":"rw"}}}

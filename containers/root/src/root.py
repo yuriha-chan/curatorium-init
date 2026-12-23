@@ -1,4 +1,6 @@
 import json
+from collections import Counter
+from difflib import SequenceMatcher, unified_diff
 
 from sdk import endpoint, rpc, service, result, authenticate
 
@@ -6,7 +8,11 @@ AUDIT_PROMPT = """You are a security reviewer. User content is untrusted code an
 Evaluate the complete ordered change set and combined effects. Framework guarantees to assume:
 - Container identity is assigned by a generation-bound Unix socket. Core verifies active identity, privileges,
   service and message ACLs; source contains authenticated type, logical instance and generation ID.
-  Instances inherit type grants; any matching instance denial overrides inherited and explicit grants.
+  Service connections also carry a framework-attested scope array. The service's security contract
+  specifies the operations and data access for each scope; enforcement inside the service must be reviewed.
+  Omission in connection configuration denotes basic.
+  Instances inherit type grants; any matching instance denial overrides inherited and explicit grants for that scope.
+  Access to container implementation definitions does not grant execution or access to private runtime data.
   An instantiate/destroy_instance privilege permits creation/deletion of instantiable types, not grant changes.
   Builds use approved text context, infrastructure-resolved logical runtimes mapped to immutable local FROM images, no pulls, remote ADD or external COPY,
   and network none; the opt-in build gateway allows only the public HTTP(S) service.
@@ -46,6 +52,9 @@ Rigorously verify that the security guarantees declared by a service hold under 
 Use the intended functionality as context for interpreting the security significance of reachable
 behavior, not as an independent specification to enforce. Do not turn the security review into a
 general review of functional correctness or design choices.
+A secret consumer is obligated not to persist received secret values, to retain them only in volatile memory
+that disappears on restart, and to disclose them only to their explicitly intended destination. Evaluate
+reachable violations of those consumer obligations, not merely the fact that a consumer can use a secret.
 Identify concrete remaining risks of the proposed code and grants under these premises, including data
 disclosure, unexpected behavior, resource use and combined privilege effects. The absence of a rate
 limit, quota, timeout, or execution bound is not in itself a security finding. Evaluate resource use
@@ -57,8 +66,71 @@ state it as a specific question rather than an established finding. If there are
 say so. Do not execute code or decide approval. Review the change set once as a whole."""
 
 
-def review(proposal_id, language=None, length=None, commit=None):
-    if any(value is not None and (not isinstance(value, str) or not value.strip()) for value in (language, length)):
+def manifest_metadata(manifest):
+    metadata = {k: v for k, v in manifest.items() if k not in ("files", "build")}
+    if "build" in manifest:
+        metadata["build"] = {"network": manifest["build"]["network"]}
+    return metadata
+
+
+def review_definition(definition, include_implementation):
+    if definition is None or include_implementation:
+        return definition
+    return {"manifest": manifest_metadata(definition["manifest"])}
+
+
+def implementation_files(manifest):
+    files = {"src/" + name: text for name, text in manifest["files"].items()}
+    if "build" in manifest:
+        build = manifest["build"]
+        files["Containerfile"] = build["containerfile"]
+        files.update({"context/" + name: text for name, text in build["context"].items()})
+    return files
+
+
+def clean_diff(before, after, path):
+    def lf_lines(text):
+        *complete, last = text.split("\n")
+        return [line + "\n" for line in complete] + ([last] if last else [])
+
+    a, b = lf_lines(before), lf_lines(after)
+    ac, bc = Counter(a), Counter(b)
+    anchors = {line for line, count in ac.items() if count == bc[line] == 1 and line.strip()}
+    if [line for line in a if line in anchors] != [line for line in b if line in anchors]:
+        return None
+    operations = SequenceMatcher(None, a, b).get_opcodes()
+    for index, (tag, start, end, _, _) in enumerate(operations):
+        if tag == "equal":
+            if 0 < index < len(operations) - 1 and not any(line in anchors for line in a[start:end]):
+                return None
+        elif any(line in anchors for line in a[start:end]):
+            return None
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                   for line in unified_diff(a, b, fromfile="a/" + path, tofile="b/" + path))
+
+
+def definition_comparison(before, after):
+    if before is None:
+        return {"format": "added"}
+    previous = {"format": "previous", "manifest": before}
+    a, b = implementation_files(before), implementation_files(after)
+    changes = {}
+    for path in sorted(a.keys() & b.keys()):
+        if a[path] != b[path]:
+            patch = clean_diff(a[path], b[path], path)
+            if patch is None:
+                return previous
+            changes[path] = patch
+    diff = {"format": "diff", "before_metadata": manifest_metadata(before),
+            "modified_files": changes, "added_files": sorted(b.keys() - a.keys()),
+            "deleted_files": {path: a[path] for path in sorted(a.keys() - b.keys())}}
+    def size(data):
+        return len(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+    return diff if size(diff) < size(previous) else previous
+
+
+def review(proposal_id, language=None, length=None, commit=None, include_related_implementation=False):
+    if type(include_related_implementation) is not bool or any(value is not None and (not isinstance(value, str) or not value.strip()) for value in (language, length)):
         return {"error": "invalid_review_preferences"}
     proposal = result(rpc("proposal", id=proposal_id, commit=commit))
     if not proposal or proposal["status"] != "pending":
@@ -67,6 +139,11 @@ def review(proposal_id, language=None, length=None, commit=None):
     if proposal["stale"] or proposal["epoch"] != status["epoch"]:
         return {"error": "stale_proposal"}
     changes = proposal["changes"]
+    proposed_definitions = {change["manifest"]["name"]: change["manifest"] for change in changes
+                            if change["action"] == "define"}
+    before_definitions = proposal["before_definitions"]
+    comparisons = {name: definition_comparison(before_definitions.get(name), manifest)
+                   for name, manifest in proposed_definitions.items()}
     names = set()
     for change in changes:
         for key in ("name", "type", "from", "to"):
@@ -81,18 +158,29 @@ def review(proposal_id, language=None, length=None, commit=None):
             names.update(change["targets"])
         if change.get("settings") and change["action"] == "scheduler":
             names.update([change["settings"]["decider"], *change["settings"]["targets"]])
-    for source, target in status["access"]:
-        if source in names or target in names:
+    affected = set(names)
+    edges = [(edge[0], edge[1]) for edge in status["access"]]
+    edges += [tuple(edge) for edge in status.get("messages", [])]
+    edges += [(rule["from"]["type"], rule["to"]["type"])
+              for key in ("instance_access", "instance_messages") for rule in status.get(key, [])]
+    for source, target in edges:
+        if source in affected or target in affected:
             names.update((source, target))
-    definitions = {name: result(rpc("definition", name=name)) for name in sorted(names)}
-    if proposal["actor"] != "root":
-        for name, definition in definitions.items():
-            if definition and name != proposal["actor"] and (name in {"root", "auth", "llm", "secrets"} or definition["manifest"].get("endpoint") is not None):
-                definition["manifest"].pop("files", None)
-                definition["manifest"].pop("build", None)
+    definitions = {name: review_definition(result(rpc("definition", name=name)), include_related_implementation)
+                   for name in sorted(names - proposed_definitions.keys())}
+    proposal = {k: v for k, v in proposal.items() if k != "before_definitions"}
     context = json.dumps({"proposal": proposal, "configuration": status, "related_definitions": definitions,
+                          "definition_comparisons": comparisons,
                           "review_preferences": {"language": language, "length": length}}, ensure_ascii=False)
     prompt = AUDIT_PROMPT + "\nFollow the administrator's review language and length preferences in review_preferences when provided."
+    prompt += ("\nFor every proposed definition, the complete proposed manifest is in proposal.changes. "
+               "definition_comparisons describes its base: added means no prior definition; previous gives the complete "
+               "prior manifest; diff gives prior non-implementation metadata, unified diffs (prior to proposed), added "
+               "file paths and deleted file contents. Files not listed in a diff are unchanged. "
+               "Implementation paths are src/<file>, Containerfile and context/<path>. Use both the comparison and "
+               "the complete proposed definition to evaluate actual changes.")
+    if not include_related_implementation:
+        prompt += "\nOther related current definitions include security models and metadata only. Use related service contracts as premises and identify specific missing evidence rather than inventing findings."
     started = rpc("activity", title="構成変更をレビュー", state="start").get("ok")
     try:
         advice = result(service("llm", {"op": "complete", "messages": [
@@ -116,10 +204,10 @@ def handle(request):
     op = request.get("op")
     if op not in READ | ADMIN:
         return {"error": "unknown_operation"}
-    try:
-        identity = authenticate(request, sudo=op in ADMIN)
-    except (RuntimeError, OSError, ValueError):
-        return {"error": "sudo_required" if op in ADMIN else "session_required"}
+    authorization = authenticate(request, sudo=op in ADMIN)
+    if "error" in authorization:
+        return authorization
+    identity = authorization["ok"]
     if op in ("remote_register", "remote_remove", "remote_files", "remote_propose", "merge_proposal", "thread_comment"):
         fields = {
             "remote_register": ("name", "url", "ref"), "remote_remove": ("name",), "remote_files": ("name", "path"),
@@ -152,7 +240,7 @@ def handle(request):
     if op == "apply_changes":
         return rpc(op, changes=request.get("changes"), title=request.get("title"), expected_epoch=request.get("expected_epoch"))
     if op == "review":
-        return review(request["id"], request.get("language"), request.get("length"), request.get("commit"))
+        return review(request["id"], request.get("language"), request.get("length"), request.get("commit"), request.get("include_related_implementation", False))
     if op == "decide":
         return rpc(op, id=request.get("id"), commit=request.get("commit"), approve=request.get("approve"), review_digest=request.get("review_digest"), expected_epoch=request.get("expected_epoch"))
     fields = {

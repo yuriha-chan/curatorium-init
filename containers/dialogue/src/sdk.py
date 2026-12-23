@@ -100,7 +100,7 @@ def service(target, request, parent=None, *, on_frame=None, cancellation=None):
             write(sock, {"op": "connect", "to": target, "parent": parent})
             reply = read(reader)
             if "error" in reply:
-                return reply
+                return {**reply, "detail": target}
             result(reply)
             write(sock, request)
             while True:
@@ -144,10 +144,20 @@ def serve(handler, *, pass_socket=False, concurrent=False):
 
 
 def authenticate(request, sudo=False):
-    identity = result(service("auth", {"op": "verify", "session": request.get("session"), "sudo": request.get("sudo")}))
-    if not identity.get("authenticated") or (sudo and not identity.get("sudo")):
-        raise RuntimeError("sudo_required" if sudo else "session_required")
-    return identity
+    try:
+        response = service("auth", {"op": "verify", "session": request.get("session"), "sudo": request.get("sudo")})
+    except (OSError, ValueError, RuntimeError):
+        return {"error": "auth_service_failed", "detail": "connection_failed"}
+    if "error" in response:
+        return {"error": "auth_service_failed", "detail": response["error"]}
+    identity = response.get("ok")
+    if not isinstance(identity, dict) or type(identity.get("authenticated")) is not bool or type(identity.get("sudo")) is not bool:
+        return {"error": "auth_service_failed", "detail": "invalid_response"}
+    if not identity["authenticated"]:
+        return {"error": "session_required"}
+    if sudo and not identity["sudo"]:
+        return {"error": "sudo_required"}
+    return {"ok": identity}
 
 
 def endpoint(name, handler, *, pass_socket=False):

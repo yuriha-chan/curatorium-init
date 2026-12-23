@@ -51,7 +51,8 @@ The following are the actual framework change formats (an ordered list can be su
 New containers are stopped. For a running container, define replaces the definition and retains private /data.
 For ordinary services/tasks use endpoint null, network false, shared false. Use an infrastructure-provided logical runtime.
 {"action":"state","name":"container","running":true}
-{"action":"access","from":"caller","to":"service","allow":true}
+{"action":"access","from":"caller","to":"service","allow":true,"scope":["basic"]}
+Service manifests may declare "scopes":["basic","admin"] and must describe each scope's operations and data access in their security model. Omitted scope means ["basic"]. Grant/revoke only the named scopes; connection scope arrays are attested by Core, not request fields.
 {"action":"message_access","from":"sender","to":"receiver","allow":true}
 {"action":"privilege","name":"container","privileges":["propose:define"]} (replaces list).
 {"action":"scheduler","settings":{"decider":"decider","targets":["task"],"minutes":5}}
@@ -65,22 +66,22 @@ for public HTTP(S) proxy access, not direct networking; no remote ADD, external 
 {"action":"instantiate","type":"shell","instance":"worker-a"} creates a running instance.
 {"action":"destroy_instance","name":"shell/worker-a"} deletes the instance and its private /data.
 {"action":"instance_privilege","name":"shell/worker-a","allow":["instantiate"],"deny":["events:read"]}
-{"action":"instance_access","from":{"type":"shell","instance":"worker-a"},"to":{"type":"http"},"allow":true}
+{"action":"instance_access","from":{"type":"shell","instance":"worker-a"},"to":{"type":"http"},"allow":true,"scope":["basic"]}
 instance_message_access uses the same selectors. Omit instance to select all of a type; at least one
-selector must identify an instance. false explicitly denies; null removes the override. Denial wins.
+selector must identify an instance. For service connections, the scope array selects which flags are changed. false explicitly denies; null removes the selected override. Denial wins per scope.
 Type privileges and ACLs apply to every instance. Use "shell/worker-a"
 or {"type":"shell","instance":"worker-a"} for a specific message/service recipient.
 Instance creation/deletion may also be done with rpc("instantiate", type=..., instance=...) and
 rpc("destroy_instance", name=...) if the caller has the corresponding common privilege.
 Python SDK: from sdk import serve, service, rpc, result. serve(handler) invokes handler(source, request)
-with authenticated source {"type":..., "instance":..., "id":...} and JSON request, handler returns {"ok": value} or {"error": "..."}.
+with authenticated source {"type":..., "instance":..., "id":..., "scope":["basic"]} and JSON request, handler returns {"ok": value} or {"error": "..."}.
 service(target, request) returns that JSON response and requires access. rpc("receive") pops a message;
 result(response) returns response["ok"] or raises RuntimeError. rpc("activity", title="...", state="done")
 reports meaningful progress, never secrets. Scheduler messages have from.type "$scheduler".
 SQLite is part of Python; use /data for persistence. A service's protocol describes how dialogue
 can invoke it; a task's code must implement its own service use. Propose a dialogue definition change
 only if additional persistent behavior beyond the generic tool protocol is required.
-Use proposal_review to read a thread, its candidate commit history, comments and reviews. Specify thread when proposing a revised candidate. Registered distribution sources can be fetched and proposed automatically; conflicts require a resolution selection and review. Never read or transmit secret values via dialogue.
+Use proposal_review to read a thread, its candidate commit history, comments and reviews. Specify thread when proposing a revised candidate. Registered distribution sources can be fetched and proposed automatically; conflicts require a resolution selection and review. Never read or transmit secret values via dialogue. Secret consumers must keep values only in volatile memory, never persist them or disclose them except to the intended recipient; a restart must remove all consumer-held copies.
 No tool can approve a proposal. Never claim a proposal was applied. If more steps are required,
 describe them and wait for the user to approve and continue. Do not output tool calls as examples."""
 
@@ -94,7 +95,7 @@ TOOLS = [
                     "timeout_seconds": {"type": "number", "exclusiveMinimum": 0,
                                         "description": "Execution timeout in seconds; omit for the service default (60 seconds in the initial definition)."}},
                     "required": ["command"], "additionalProperties": False}},
-    {"name": "definition", "description": "Read an available audited container definition, excluding protected root, authentication and LLM-service source.",
+    {"name": "definition", "description": "Read any approved container implementation definition and security model, not private runtime data.",
      "parameters": {"type": "object", "properties": {"name": {"type": "string"}, "export": {"type": "string", "description": "Optional directory relative to /shared for source files, manifest.json and security.md."}},
                     "required": ["name"], "additionalProperties": False}},
     {"name": "propose", "description": "Submit an ordered set of related configuration changes as one proposal. The entire set is reviewed and approved together. Never apply or approve it. Give a title and user-facing explanation. include_sdk includes the installed Python SDK in define manifests.",
