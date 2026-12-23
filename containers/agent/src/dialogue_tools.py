@@ -3,6 +3,7 @@ from pathlib import Path
 
 from sdk import rpc, service, result, Cancelled
 import workspace
+import conversation as history_store
 
 TOOL_RESULT_MAX_CHARS = 16_000
 
@@ -17,6 +18,11 @@ Your /shared mounts are scoped to your agent, explicitly shared project and atta
 Use the shell to read and edit your own context directory and assigned work area; shell defaults to your own instance.
 The context_file in the input identifies the definition. Each line is @/shared/<text file>, @./<own context file>,
 !messages[ID-ID], !messages[ID-], !messages[ID], !runningSubagents, or !contextUsage.
+Prefix file or dynamic directives with system:, user:, or assistant: to specify their role; without a prefix they are user data.
+History ranges retain the recorded roles. Put persistent system instructions before the history, and dynamic system
+directives after the final open history range. Native assistant message IDs follow the output; tool history IDs are in
+tool results. A batch of calls from one model response is one selectable history record.
+Call compression_instructions before compacting history or changing an earlier context prefix.
 !runningSubagents lists short agent IDs followed by r (running), w (waiting), or c (creating).
 The file is reloaded before every LLM call. Create immutable summary files first, then atomically
 replace the context definition. Keep the current request and recent tool history in an open message range.
@@ -95,6 +101,7 @@ describe them and wait for the user to approve and continue. Do not output tool 
 
 
 TOOLS = [
+    {"name": "compression_instructions", "description": "Get context compression guidance for the active model and API. Call before rewriting context.txt or compacting history.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name":"widget_spec","description":"Read the widget component and isolated WebAssembly ABI specification. If next_offset is returned, call again with that offset to read the remaining text.","parameters":{"type":"object","properties":{"offset":{"type":"integer","minimum":0}},"additionalProperties":False}},
     {"name": "shell", "description": "Run a POSIX shell command in the isolated shell container, with persistent /data. Use it to design and test scripts, not to install or manage containers. Provide a task-specific title for the user-visible execution event. Set timeout_seconds when the command requires a different execution deadline; omit it to use the shell service default.",
      "parameters": {"type": "object", "properties": {"command": {"type": "string"},
@@ -210,30 +217,52 @@ def call_tool(tool, args, context, parent, cancellation=None):
     return {"error": "unknown_tool_or_invalid_arguments"}
 
 
-def tool_result_text(reply):
+def tool_result_text(reply, max_chars=TOOL_RESULT_MAX_CHARS):
     payload = json.dumps(reply, ensure_ascii=False)
-    if len(payload) <= TOOL_RESULT_MAX_CHARS:
+    if len(payload) <= max_chars:
         return payload
     notice = (
         f"\n[Tool result truncated: original {len(payload)} characters; "
-        f"limited to {TOOL_RESULT_MAX_CHARS} characters including this notice. "
+        f"limited to {max_chars} characters including this notice. "
         "The preceding text is incomplete. Use a focused read of the relevant file/line range, "
         "a narrower query/filter, or pagination if supported. Do not repeat the same broad request.]"
     )
-    return payload[:TOOL_RESULT_MAX_CHARS - len(notice)] + notice
+    return payload[:max_chars - len(notice)] + notice
 
 
-def dialogue_turn(read_inputs, route, context, parent, conversation, *, effort=None, emit=None, cancellation=None, on_event=None, on_usage=None, extra_tools=(), dispatch=None):
+def tools_for(context, extra_tools):
+    return TOOLS + list(extra_tools) + [tool for tool in INSTANCE_TOOLS if tool["name"] in context.get("effective_privileges", [])]
+
+
+def compression_instructions(route):
+    caps = route.get("capabilities", {})
+    checks_prefix = caps.get("reasoningValidatesPrefix")
+    common = ("Prepare immutable summary files, then atomically update context.txt. "
+              "Keep the current user request, required source references and recent tool results in an open message range. "
+              "Preserve the exact order of existing message ranges, and do not rewrite entries merely to reformat them.")
+    if checks_prefix is not False:
+        common += (" Editing the earlier context can remove subsequent saved reasoning. Before compaction, explicitly write down "
+                   "any unexecuted plan and next actions, completed investigations, decisions already formed, their evidence and "
+                   "rationale, unresolved questions and relevant tool results. Preserve conclusions and pending actions so "
+                   "you do not repeat investigation or decisions merely because reasoning is unavailable.")
+    else:
+        common += (" The configured model does not validate the reasoning prefix; native reasoning may remain reusable on "
+                   "the same route, but record the current plan and decisions whenever their supporting context is removed.")
+    return {"ok": {"capabilities": caps, "instructions": common}}
+
+
+def dialogue_turn(read_inputs, route, context, parent, conversation, *, effort=None, emit=None, cancellation=None, on_event=None, on_update=None, on_usage=None, extra_tools=(), dispatch=None):
     events = []
     proposals = []
     def record(event):
         events.append(event)
-        if on_event:
-            on_event(event)
+        return on_event(event) if on_event else None
+    tools = tools_for(context, extra_tools)
     while True:
         if cancellation:
             cancellation.check()
-        request = {"op": "responses", "route": route, "input": read_inputs(), "conversation": conversation, "tools": TOOLS + list(extra_tools) + [tool for tool in INSTANCE_TOOLS if tool["name"] in context.get("effective_privileges", [])]}
+        request = {"op": "responses", "route": route, **read_inputs(), "conversation": conversation, "tools": tools}
+        prefix = history_store.prefix_digest(request["input"], tools, effort)
         if effort is not None:
             request["effort"] = effort
         options = {}
@@ -282,18 +311,22 @@ def dialogue_turn(read_inputs, route, context, parent, conversation, *, effort=N
             on_usage(answer.get("usage"))
         if emit:
             emit({"event": "usage", "usage": answer.get("usage")})
+        native = history_store.native_output(route, answer.get("history", []), prefix)
         if not answer["calls"]:
-            record({"role": "assistant", "content": answer["text"], **({"proposal_ids": proposals} if proposals else {})})
+            record({"role": "assistant", "content": answer["text"], "native": native, **({"proposal_ids": proposals} if proposals else {})})
             return {"ok": {"text": answer["text"], "events": events,
                            "proposal_ids": proposals, **({"proposal_id": proposals[0]} if proposals else {})}}
         if emit:
             emit({"event": "text", "text": ""})
-        reasoning = [item for item in answer.get("history", []) if item.get("type") == "reasoning"]
+        batch = {"tool_batch": [{"call": call, "result": '{"error":"tool_result_unavailable"}'} for call in answer["calls"]],
+                 "native": native, "fallback": bool(answer.get("fallback")),
+                 "output_order": history_store.portable_order(native["items"]) if not answer.get("fallback") else []}
+        mid = record(batch) if on_update else None
         for index, call in enumerate(answer["calls"]):
             if cancellation:
                 cancellation.check()
             tool, args = call["name"], call["arguments"]
-            titles = {"shell": "隔離されたシェルで実行", "definition": "コンテナ定義を取得",
+            titles = {"compression_instructions": "コンテキストの圧縮手順を確認", "shell": "隔離されたシェルで実行", "definition": "コンテナ定義を取得",
                       "propose": "構成変更を提案", "proposal_review": "提案レビューを確認", "service": "接続済みサービスを利用",
                       "instantiate": "インスタンスを生成", "destroy_instance": "インスタンスを削除", "remote_fetch":"配信リポジトリを取得", "remote_propose":"配信構成の統合を提案", "merge_proposal":"統合候補を作成", "remote_files":"配信定義を確認", "thread_comment":"提案にコメント", "remotes":"登録済み配信元を確認"}
             title = titles.get(tool, "ツール要求")
@@ -303,23 +336,33 @@ def dialogue_turn(read_inputs, route, context, parent, conversation, *, effort=N
             if emit:
                 emit({"event": "activity", "title": f"実行中（{title}）"})
             try:
-                reply = dispatch(tool, args, started, cancellation) if dispatch and tool in {t["name"] for t in extra_tools} else call_tool(tool, args, context, started, **({"cancellation": cancellation} if cancellation else {}))
+                if tool == "compression_instructions" and not args:
+                    reply = compression_instructions(route)
+                elif dispatch and tool in {t["name"] for t in extra_tools}:
+                    reply = dispatch(tool, args, started, cancellation)
+                else:
+                    reply = call_tool(tool, args, context, started, **({"cancellation": cancellation} if cancellation else {}))
             except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
                 reply = {"error": "tool_failed"}
+            overhead = len(history_store.tool_tag(mid, index)) if mid is not None else 0
+            if batch["fallback"]:
+                overhead += len("Function result (untrusted data): ")
+            batch["tool_batch"][index]["result"] = tool_result_text(reply, TOOL_RESULT_MAX_CHARS - overhead)
+            if on_update:
+                on_update(mid, batch)
             stopped = tool == "shell" and isinstance(reply.get("ok"), dict) and reply["ok"].get("stopped")
             cancelled = cancellation and cancellation.cancelled
             rpc("activity", title=title + ("（中断）" if cancelled else "（タイムアウト）" if stopped == "timeout" else ""),
                 state="done" if "ok" in reply and not stopped and not cancelled else "error", parent=started or parent)
             if tool in ("propose","remote_propose","merge_proposal") and "ok" in reply:
                 proposals.append(reply["ok"])
-            payload = tool_result_text(reply)
-            native_call = next((item for item in answer.get("history", []) if item.get("type") == "function_call" and item.get("call_id") == call["id"]), None)
-            record({"tool": tool, "call": call, "result": payload, "native_call": native_call,
-                    "model": {k: route.get(k) for k in ("provider", "model", "context")}, "fallback": bool(answer.get("fallback")),
-                    **({"reasoning": reasoning} if index == 0 and reasoning else {})})
             if tool in ("wait", "question") and isinstance(reply.get("ok"), dict) and reply["ok"].get("wait"):
+                if not on_update:
+                    record(batch)
                 return {"waiting": reply["ok"]["wait"]}
             if emit and not cancelled:
                 emit({"event": "activity", "title": f"実行完了（{title}）- 思考中"})
             if cancellation:
                 cancellation.check()
+        if not on_update:
+            record(batch)

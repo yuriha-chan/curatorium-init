@@ -7,7 +7,7 @@ from pathlib import Path
 import agent_tools
 import conversation
 import workspace
-from dialogue_tools import PROMPT, dialogue_turn
+from dialogue_tools import PROMPT, dialogue_turn, tools_for
 from sdk import Cancellation, Cancelled, rpc, service, serve, write, cancel_on_disconnect
 
 IDENTITY = Path("/data/agent.json")
@@ -61,7 +61,7 @@ def subagents():
 
 def history():
     cid = SCOPE["id"]
-    return {"messages":[e for e in conversation.history(cid) if e.get("role") in ("user","assistant","error")],
+    return {"messages":[conversation.portable_event(e) for e in conversation.history(cid) if e.get("role") in ("user","assistant","error")],
             **conversation.preferences(cid), **{k:STATE.get(k) for k in ("active","activity","partial","state","question")}}
 
 
@@ -115,7 +115,8 @@ def run(token):
             def read_inputs():
                 with LOCK:
                     update(seen=STATE["inbox"])
-                    return conversation.inputs(cid, route, PROMPT, {**config,"agent_scope":SCOPE}, subagents)
+                    return conversation.context_request(cid, route, PROMPT, {**config,"agent_scope":SCOPE}, subagents,
+                                                        tools=tools_for(config, agent_tools.TOOLS), effort=prefs["effort"])
             def emit(frame):
                 token.check()
                 with LOCK:
@@ -129,6 +130,7 @@ def run(token):
                         update(usage=frame["usage"])
             outcome = dialogue_turn(read_inputs, route, config, parent, str(cid), effort=prefs["effort"], emit=emit,
                                     cancellation=token, on_event=lambda e:conversation.append(cid,e),
+                                    on_update=lambda mid,e:conversation.update_event(cid,mid,e),
                                     on_usage=lambda value:conversation.usage(cid,value),
                                     extra_tools=agent_tools.TOOLS, dispatch=agent_tools.dispatch)
             error = outcome.get("error")
@@ -265,7 +267,7 @@ def handle(source, request, client=None):
             return {"ok":history()}
     if op == "export_history":
         with LOCK:
-            return {"ok":{"events":conversation.history(cid), **conversation.preferences(cid)}}
+            return {"ok":{"events":[conversation.portable_event(e) for e in conversation.history(cid)], **conversation.preferences(cid)}}
     if op == "conversation_settings":
         selection, effort = request.get("selection"), request.get("effort")
         if not valid_selection(selection, effort):

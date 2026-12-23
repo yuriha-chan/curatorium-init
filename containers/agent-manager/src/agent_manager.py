@@ -115,7 +115,7 @@ def ensure_dir(path):
 
 
 def default_context(project):
-    return DEFAULT_CONTEXT.replace("!messages[1-]", (f"@/shared/project/{project}/context/AGENTS.md\n" if project else "")+"!messages[1-]")
+    return DEFAULT_CONTEXT.replace("!messages[1-]", (f"system:@/shared/project/{project}/context/AGENTS.md\n" if project else "")+"!messages[1-]")
 
 
 def prepare_project(name):
