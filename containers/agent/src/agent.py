@@ -207,6 +207,8 @@ def watch(request, client):
 
 def deliver(request):
     kind, text, sender = request.get("kind"), request.get("text"), request.get("sender")
+    if "sender" not in request or (sender is not None and type(sender) is not int):
+        return {"error":"invalid_message"}
     if not isinstance(text,str) or kind not in ("message","question","answer","result","task","steer"):
         return {"error":"invalid_message"}
     with LOCK:
@@ -222,7 +224,7 @@ def deliver(request):
         if delivery_id <= STATE.get("last_delivery",0):
             return {"ok":True}
         if not any(e.get("delivery_id") == delivery_id for e in conversation.history(SCOPE["id"])):
-            conversation.append(SCOPE["id"], {"role":"user", "content":prefix+"\n"+text,"delivery_id":delivery_id})
+            conversation.append(SCOPE["id"], {"role":"user", "content":prefix+"\n"+text,"delivery_id":delivery_id,"sender":sender})
         answers = list(STATE.get("answers", []))
         if kind == "answer":
             answers.append(request.get("question_id"))

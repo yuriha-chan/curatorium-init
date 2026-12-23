@@ -198,10 +198,8 @@ def create(*, title=None, parent=None, project=None, share=False, context=None, 
         mounts = {"context/common":"ro" if parent else "rw",f"conversation/{cid}":"rw",f"attachment/{cid}":"ro"}
         if project and (not parent or share and f"project/{project}" in parent["mounts"]):
             mounts[f"project/{project}"] = parent["mounts"][f"project/{project}"] if parent else "rw"
-        if parent and share:
-            mounts[f"attachment/{parent['id']}"] = "ro"
-            if f"project/{project}" not in mounts:
-                mounts[f"conversation/{parent['id']}/workspace"] = "rw"
+        if parent and share and f"project/{project}" not in mounts:
+            mounts[f"conversation/{parent['id']}/workspace"] = "rw"
         initial = default_context(project if f"project/{project}" in mounts else None)
         if fork_source is not None:
             old = f"/shared/attachment/{fork_source}/"

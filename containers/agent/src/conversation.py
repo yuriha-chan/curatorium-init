@@ -217,7 +217,13 @@ def message_items(event, route):
     role = event["role"]
     if role == "error":
         return [{"role": "user", "content": f"[message {event['id']}] Execution error: " + event["content"] + ((" — " + event["detail"]) if event.get("detail") else "")}]
-    return [{"role": role, "content": content(event["content"], images=role == "user", prefix=f"[message {event['id']}]\n")}]
+    # A mailbox message from another agent is text, not a request to read
+    # files using the recipient's allocation. Only attested user messages
+    # can expand images; old deliveries without sender metadata remain text.
+    user_message = role == "user" and (
+        "delivery_id" not in event or ("sender" in event and event["sender"] is None)
+    )
+    return [{"role": role, "content": content(event["content"], images=user_message, prefix=f"[message {event['id']}]\n")}]
 
 
 def inputs(cid, route, prompt, configuration, running_subagents=None):
