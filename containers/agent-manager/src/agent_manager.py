@@ -145,9 +145,12 @@ def provision(cid):
         cfg = result(rpc("design_context"))
         for typ, address, title in (("agent",agent_name(cid),row["title"]),
                                      ("shell",shell_name(cid),"Shell: "+row["title"])):
+            subtype = setup.get("subtype" if typ == "agent" else "shell_subtype")
             current = cfg["containers"].get(address)
             if current is None:
-                result(rpc("instantiate",type=typ,instance=address.split("/")[1],title=title,workspace=row["mounts"]))
+                result(rpc("instantiate",type=typ,instance=address.split("/")[1],title=title,workspace=row["mounts"],subtype=subtype))
+            elif current.get("subtype") != subtype:
+                raise ValueError("instance_subtype_conflict")
             elif current.get("workspace_allocation") != row["mounts"]:
                 raise ValueError("instance_allocation_conflict")
         # Runtime reconciles asynchronously; do not connect to a failed container.
@@ -183,7 +186,10 @@ def provision(cid):
             CREATING.discard(cid)
 
 
-def create(*, title=None, parent=None, project=None, share=False, context=None, files=None, task=None, selection=None, effort=None, events=None, fork_source=None):
+def create(*, title=None, parent=None, project=None, share=False, context=None, files=None, task=None, selection=None, effort=None, events=None, fork_source=None, subtype=None, shell_subtype=None):
+    for value in (subtype, shell_subtype):
+        if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", value)):
+            raise ValueError("invalid_subtype")
     if title is not None and (not isinstance(title,str) or not title.strip()):
         raise ValueError("invalid_title")
     if project is not None:
@@ -215,7 +221,7 @@ def create(*, title=None, parent=None, project=None, share=False, context=None, 
                     return {k:rewrite(v) for k,v in value.items()}
                 return value
             events = rewrite(events or [])
-        setup = {"fork_source":fork_source,"context":context if context is not None else initial,"default_context":initial,
+        setup = {"subtype":subtype,"shell_subtype":shell_subtype,"fork_source":fork_source,"context":context if context is not None else initial,"default_context":initial,
                  "files":files or {},"task":task,"selection":selection,"effort":effort,"events":events or []}
         db.execute("UPDATE agents SET title=?, mounts=?, setup=? WHERE id=?",
                    (title or f"会話 {cid}",json.dumps(mounts),json.dumps(setup,ensure_ascii=False),cid))
@@ -326,7 +332,7 @@ def spawn(owner, request):
         prefs = result(service(agent_name(owner["id"]),{"op":"history"}))
     return create(title=request["title"],parent=owner,project=owner["project"],share=request.get("share_workspace",False),
                   context=context,files=files,task=request["task"],selection=request.get("selection",prefs["selection"]),
-                  effort=request.get("effort",prefs["effort"]),events=events,fork_source=fork_source)
+                  effort=request.get("effort",prefs["effort"]),events=events,fork_source=fork_source,subtype=request.get("subtype"),shell_subtype=request.get("shell_subtype"))
 
 
 def copy_files(source,target):
@@ -363,7 +369,7 @@ def fork(row, request):
             return {"error":"invalid_message"}
         events = [e for e in events if e["id"] <= request["message"]]
     return create(title=request.get("title") or row["title"]+" (fork)",project=row["project"],
-                  context=context,files=copy_context(path),events=events,selection=data["selection"],effort=data["effort"],fork_source=row["id"])
+                  context=context,files=copy_context(path),events=events,selection=data["selection"],effort=data["effort"],fork_source=row["id"],subtype=request.get("subtype"),shell_subtype=request.get("shell_subtype"))
 
 
 def stream_service(target, request, client):
@@ -405,7 +411,7 @@ def agent_operation(owner, request, client):
         with database() as db:
             sid = db.execute("INSERT INTO shells(agent,title,mounts) VALUES(?,?,?)",
                              (owner["id"],title,json.dumps(mounts))).lastrowid
-        result(rpc("instantiate",type="shell",instance=shell_name(owner["id"],sid).split("/")[1],title=title,workspace=mounts))
+        result(rpc("instantiate",type="shell",instance=shell_name(owner["id"],sid).split("/")[1],title=title,workspace=mounts,subtype=request.get("subtype")))
         return {"ok":"s-"+str(sid)}
     if op in ("send_message","answer_question","cancel_agent"):
         target = get_agent(request.get("to") if op != "cancel_agent" else request.get("id"))
@@ -494,7 +500,7 @@ def user_operation(request, client):
             rows = listing()
         return {"ok":rows}
     if op == "conversation_create":
-        return create(title=request.get("title"),project=request.get("project"))
+        return create(title=request.get("title"),project=request.get("project"),subtype=request.get("subtype"),shell_subtype=request.get("shell_subtype"))
     if op in ("workspace_list","workspace_get","workspace_put"):
         return workspace.operation(request)
     row = get_agent(request.get("conversation"))

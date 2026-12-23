@@ -67,14 +67,22 @@ for public HTTP(S) proxy access, not direct networking; no remote ADD, external 
 {"action":"destroy_instance","name":"shell/worker-a"} deletes the instance and its private /data.
 {"action":"instance_privilege","name":"shell/worker-a","allow":["instantiate"],"deny":["events:read"]}
 {"action":"instance_access","from":{"type":"shell","instance":"worker-a"},"to":{"type":"http"},"allow":true,"scope":["basic"]}
-instance_message_access uses the same selectors. Omit instance to select all of a type; at least one
-selector must identify an instance. For service connections, the scope array selects which flags are changed. false explicitly denies; null removes the selected override. Denial wins per scope.
+instance_message_access uses the same selectors. Omit both instance and subtype to select all of a type; at least one
+selector must identify an instance or subtype. For service connections, the scope array selects which flags are changed. false explicitly denies; null removes the selected override. Denial wins per scope.
+{"action":"define_subtype","type":"shell","name":"restricted","security":"Additional promises; parent promises still apply.","workspace_allocatable":{}}
+{"action":"destroy_subtype","type":"shell","name":"restricted"} requires no registered members, including stopped ones.
+{"action":"subtype_privilege","type":"shell","name":"restricted","allow":[],"deny":[]} replaces subtype privilege lists.
+instantiate accepts optional subtype; omitted or null means direct type membership, never an implicit default.
+Membership is immutable until deletion/recreation. Subtypes share implementation and cannot relax parent promises.
+Selectors may use type+subtype (a name selects that subtype, explicit null selects direct members); omission selects all type members.
+Do not combine instance and subtype. Both ACL endpoints accept these selectors; at least one must select instance or subtype.
+workspace_allocatable on a subtype may only narrow the type envelope; omission inherits, {} allows no dynamic allocation.
 Type privileges and ACLs apply to every instance. Use "shell/worker-a"
 or {"type":"shell","instance":"worker-a"} for a specific message/service recipient.
 Instance creation/deletion may also be done with rpc("instantiate", type=..., instance=...) and
 rpc("destroy_instance", name=...) if the caller has the corresponding common privilege.
 Python SDK: from sdk import serve, service, rpc, result. serve(handler) invokes handler(source, request)
-with authenticated source {"type":..., "instance":..., "id":..., "scope":["basic"]} and JSON request, handler returns {"ok": value} or {"error": "..."}.
+with authenticated source {"type":..., "instance":..., "subtype":..., "id":..., "scope":["basic"]} and JSON request, handler returns {"ok": value} or {"error": "..."}.
 service(target, request) returns that JSON response and requires access. rpc("receive") pops a message;
 result(response) returns response["ok"] or raises RuntimeError. rpc("activity", title="...", state="done")
 reports meaningful progress, never secrets. Scheduler messages have from.type "$scheduler".
@@ -124,7 +132,7 @@ TOOLS = [
 
 INSTANCE_TOOLS = [
     {"name": "instantiate", "description": "Create a running instance of an approved instantiable type using the common instantiate privilege; no additional grants are attached.",
-     "parameters": {"type": "object", "properties": {"type": {"type": "string"}, "instance": {"type": "string"}}, "required": ["type", "instance"], "additionalProperties": False}},
+     "parameters": {"type": "object", "properties": {"type": {"type": "string"}, "instance": {"type": "string"}, "subtype": {"type": ["string", "null"]}}, "required": ["type", "instance"], "additionalProperties": False}},
     {"name": "destroy_instance", "description": "Remove an instance and its private /data using the common destroy_instance privilege. Do not call unless the user requested or authorized this deletion.",
      "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": False}}
 ]
@@ -158,7 +166,7 @@ def call_tool(tool, args, context, parent, cancellation=None):
         if instance is not None and not isinstance(instance, str):
             return {"error": "invalid_tool_arguments"}
         return service("agent-manager", {"op":"shell", "request":request, **({"instance":instance} if instance else {})}, parent=parent, **options)
-    if tool == "instantiate" and set(args) == {"type", "instance"} and all(isinstance(x,str) for x in args.values()):
+    if tool == "instantiate" and {"type", "instance"} <= set(args) <= {"type", "instance", "subtype"} and all(isinstance(args[x],str) for x in ("type", "instance")) and (args.get("subtype") is None or isinstance(args["subtype"],str)):
         return rpc("instantiate", **args)
     if tool == "destroy_instance" and set(args) == {"name"} and isinstance(args["name"], str):
         return rpc("destroy_instance", **args)

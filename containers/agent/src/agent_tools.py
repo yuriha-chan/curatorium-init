@@ -9,14 +9,14 @@ IDS = {"type":"array","items":ID}
 TOOLS = [
     tool("spawn_agent", "Create a subagent and asynchronously assign a task. Prepare initial context as text or a context_file in your allowed shared storage. Copy explicit files into the child's context directory; @./name refers to such a file. Choose whether to share the project's or parent's workspace, not the parent's attachment directory. The task is a text message. Set fork_history to copy your selected history and context; through_message is an optional inclusive message ID.", {
         "title":STRING,"task":STRING,"context":STRING,"context_file":STRING,"files":{"type":"object","additionalProperties":STRING},
-        "share_workspace":{"type":"boolean"},"fork_history":{"type":"boolean"},"through_message":ID,"selection":{"type":"object","properties":{"provider":STRING,"model":STRING},"required":["provider","model"],"additionalProperties":False},"effort":STRING}, ("title","task")),
+        "subtype":{"type":["string","null"]}, "shell_subtype":{"type":["string","null"]}, "share_workspace":{"type":"boolean"},"fork_history":{"type":"boolean"},"through_message":ID,"selection":{"type":"object","properties":{"provider":STRING,"model":STRING},"required":["provider","model"],"additionalProperties":False},"effort":STRING}, ("title","task")),
     tool("send_message","Send an asynchronous message to your parent or a child. A reply is not required.",{"to":ID,"text":STRING},("to","text")),
     tool("answer_question","Answer a question sent by a related agent using its question ID.", {"to":ID,"question_id":STRING,"text":STRING},("to","question_id","text")),
     tool("agents","List your parent and children, including their current states.",{}),
     tool("wait","Suspend execution until all specified children finish, or until the next message if omitted. Already completed children satisfy the condition.",{"agents":IDS}),
     tool("question","Ask the parent (or user for a main agent) and wait for an answer.",{"text":STRING,"options":{"type":"array","items":STRING}},("text",)),
     tool("cancel_agent","Cancel a child agent's current task, not its history.",{"id":ID},("id",)),
-    tool("shell_create","Allocate another isolated shell with the same approved storage scope, or no shared mounts. Returns its handle.",{"title":STRING,"shared":{"type":"boolean"}},("title",)),
+    tool("shell_create","Allocate another isolated shell with the same approved storage scope, or no shared mounts. Returns its handle.",{"title":STRING,"shared":{"type":"boolean"},"subtype":{"type":["string","null"]}},("title",)),
 ]
 
 def dispatch(name, args, parent, cancellation):

@@ -37,6 +37,12 @@ def socket_to(path=SOCKET, timeout=None):
 
 
 def rpc(op, **fields):
+    """Call Core, forwarding fields unchanged (including instantiate's optional subtype).
+
+    Service handler sources and received message senders are Core-attested identities:
+    type, instance, subtype (None for direct membership), id, plus service scope.
+    Never substitute identity fields from a request body.
+    """
     with socket_to() as (sock, reader):
         write(sock, {"op": op, **fields})
         return read(reader)

@@ -103,6 +103,8 @@ def export_definition(definition, target):
     for name, contents in manifest["files"].items():
         write_file(target + "/files/" + name, contents.encode())
     write_file(target + "/security.md", manifest["security"].encode())
+    if "effective_security_models" in definition:
+        write_file(target + "/effective_security_models.json", json.dumps(definition["effective_security_models"], ensure_ascii=False, indent=2).encode())
     if "build" in manifest:
         write_file(target + "/Containerfile", manifest["build"]["containerfile"].encode())
         for name, contents in manifest["build"]["context"].items():
