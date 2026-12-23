@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from sdk import serve, write, Cancellation, Cancelled, cancel_on_disconnect
 import providers
+from model_capabilities import capabilities
 
 CREDENTIAL = Path("/data/credential.json")
 MODEL_ROUTES = {}
@@ -123,10 +124,11 @@ def configured_route(provider, model):
     return route
 
 
-def route_reference(route):
+def route_reference(route, api="responses"):
     provider, model = route["provider"], route["model"]
-    token = MODEL_ROUTES.setdefault((provider, model), secrets.token_urlsafe(24))
-    return {"provider": provider, "model": model, "context": token}
+    token = MODEL_ROUTES.setdefault((provider, model, api), secrets.token_urlsafe(24))
+    return {"provider": provider, "model": model, "context": token,
+            "api": api, "capabilities": capabilities(provider, api, model)}
 
 
 def invalidate_routes(provider):
@@ -168,7 +170,9 @@ def available_models():
         {"provider": active["provider"], "model": active["model"]} if active else None)}
 
 
-def resolve_model(source, selection):
+def resolve_model(source, selection, api="responses"):
+    if api not in ("responses", "chat_completions"):
+        raise providers.InferenceError("protocol_not_supported")
     if selection is None:
         route = selected_route()
         if not route:
@@ -181,18 +185,21 @@ def resolve_model(source, selection):
             raise providers.InferenceError("invalid_model")
         route = configured_route(selection["provider"], selection["model"])
         key = (route["provider"], route["model"])
-        if route["provider"] != "compatible" and key not in MODEL_ROUTES:
+        if route["provider"] != "compatible" and not any(k[:2] == key for k in MODEL_ROUTES):
             if route["model"] not in {m["id"] for m in providers.models(route["provider"])}:
                 raise providers.InferenceError("model_not_available")
+    if route["provider"] == "chatgpt" and api != "responses":
+        raise providers.InferenceError("protocol_not_supported")
     if route["provider"] == "compatible":
-        providers.endpoint_for(route["credential"]["endpoint"], "responses")
-    return route_reference(route)
+        providers.endpoint_for(route["credential"]["endpoint"], api)
+    return route_reference(route, api)
 
 
-def pinned_route(reference):
-    if (not isinstance(reference, dict) or set(reference) != {"provider", "model", "context"} or
-        not all(isinstance(v, str) for v in reference.values()) or
-        MODEL_ROUTES.get((reference["provider"], reference["model"])) != reference["context"]):
+def pinned_route(reference, api="responses"):
+    if (not isinstance(reference, dict) or not {"provider", "model", "context"} <= set(reference) <= {"provider", "model", "context", "api", "capabilities"} or
+        not all(isinstance(reference[k], str) for k in ("provider", "model", "context")) or
+        reference.get("api", "responses") != api or
+        MODEL_ROUTES.get((reference["provider"], reference["model"], api)) != reference["context"]):
         raise providers.InferenceError("model_route_changed")
     return configured_route(reference["provider"], reference["model"])
 
@@ -230,7 +237,7 @@ def inference_operation(source, request, *, on_text=None, cancellation=None):
     protocol = request["op"]
     field = "input" if protocol == "responses" else "messages"
     valid = valid_responses_input if protocol == "responses" else valid_chat_input
-    if (not {"op", field} <= set(request) <= {"op", field, "tools", "allow_tools", "route", "conversation", "effort", "stream"} or
+    if (not {"op", field} <= set(request) <= {"op", field, "tools", "allow_tools", "route", "conversation", "effort", "stream", "instructions"} or
         not valid(request[field]) or type(request.get("allow_tools", True)) is not bool):
         return {"error": "invalid_messages"}
     effort = request.get("effort")
@@ -248,12 +255,16 @@ def inference_operation(source, request, *, on_text=None, cancellation=None):
         if "route" in request:
             if not model_authority(source):
                 return {"error": "denied"}
-            route = pinned_route(request["route"])
+            route = pinned_route(request["route"], protocol)
         else:
             route = selected_route()
             if not route:
                 return {"error": "credential_not_configured"}
     options = {}
+    if "instructions" in request:
+        if protocol != "responses" or not isinstance(request["instructions"], str) or not capabilities(route["provider"], protocol, route["model"])["systemInstructionsAfterContext"]:
+            return {"error": "instructions_not_supported"}
+        options["instructions"] = request["instructions"]
     if effort is not None:
         options["effort"] = effort
     if on_text is not None:
@@ -269,7 +280,13 @@ def operation(source, request):
     if op == "resolve_model":
         if not model_authority(source):
             return {"error": "denied"}
-        return {"ok": resolve_model(source, request.get("selection"))}
+        return {"ok": resolve_model(source, request.get("selection"), request.get("api", "responses"))}
+    if op == "model_capabilities":
+        if not model_authority(source) or not isinstance(request.get("api"), str) or request["api"] not in ("responses", "chat_completions", "messages", "generate_content"):
+            return {"error": "denied"}
+        api = request["api"]
+        route = resolve_model(source, request.get("selection"), api if api in ("responses", "chat_completions") else "responses")
+        return {"ok": capabilities(route["provider"], api, route["model"])}
     if op == "available_models":
         if not model_authority(source):
             return {"error": "denied"}

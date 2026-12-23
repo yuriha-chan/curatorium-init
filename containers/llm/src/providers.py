@@ -14,6 +14,7 @@ from urllib.parse import urlencode, urlsplit, parse_qs, urljoin
 
 import jwt
 from network import public_http
+from model_capabilities import capabilities
 
 DATA = Path("/data")
 AUTHORIZE = "https://auth.openai.com/api/accounts/authorize"
@@ -649,19 +650,27 @@ def completion_result(text, calls, history, tools, allow_tools):
     return {"text": text, "calls": [], "history": history, "fallback": False}
 
 
-def chat_payload(model, messages, tools=None, allow_tools=True):
-    body = {"model": model, "messages": messages}
+def map_roles(messages, system_role):
+    return [{**m, "role": system_role} if m.get("role") == "system" else m for m in messages]
+
+
+def chat_payload(model, messages, tools=None, allow_tools=True, *, provider="compatible"):
+    body = {"model": model, "messages": map_roles(messages, capabilities(provider, "chat_completions", model)["systemRole"])}
     if tools is not None:
         body["tools"] = [{"type": "function", "function": tool} for tool in tools]
         body["tool_choice"] = "auto" if allow_tools else "none"
     return body
 
 
-def responses_payload(model, messages, tools=None, allow_tools=True):
-    # SIWC accepts developer messages, not explicit system-role message items.
-    inputs = [{**m, "role": "developer"} if m.get("role") == "system" else m for m in messages]
+def responses_payload(model, messages, tools=None, allow_tools=True, *, provider="compatible", instructions=None):
+    caps = capabilities(provider, "responses", model)
+    inputs = map_roles(messages, caps["systemRole"])
     body = {"model": model, "input": inputs, "store": False, "stream": True,
             "include": ["reasoning.encrypted_content"]}
+    if instructions is not None:
+        if not caps["systemInstructionsAfterContext"] or not isinstance(instructions, str):
+            raise InferenceError("instructions_not_supported")
+        body["instructions"] = instructions
     if tools is not None:
         body["tools"] = [{"type": "function", **tool, "strict": False} for tool in tools]
         body["tool_choice"] = "auto" if allow_tools else "none"
@@ -779,13 +788,18 @@ def endpoint_for(endpoint, protocol):
     raise InferenceError("protocol_not_supported")
 
 
-def infer(provider, model, source, messages, tools=None, allow_tools=True, credential=None, protocol=None, conversation=None, effort=None, on_text=None, cancellation=None):
+def infer(provider, model, source, messages, tools=None, allow_tools=True, credential=None, protocol=None, conversation=None, effort=None, on_text=None, cancellation=None, instructions=None):
     if protocol is None:
         protocol = "responses" if provider == "chatgpt" or (
             provider == "compatible" and credential and credential["endpoint"].endswith("/responses")) else "chat_completions"
     if protocol not in ("responses", "chat_completions"):
         raise InferenceError("protocol_not_supported")
-    payload = (responses_payload if protocol == "responses" else chat_payload)(model, messages, tools, allow_tools)
+    if protocol == "responses":
+        payload = responses_payload(model, messages, tools, allow_tools, provider=provider, instructions=instructions)
+    else:
+        if instructions is not None:
+            raise InferenceError("instructions_not_supported")
+        payload = chat_payload(model, messages, tools, allow_tools, provider=provider)
     if effort is not None:
         if protocol == "responses":
             payload["reasoning"] = {"effort": effort}

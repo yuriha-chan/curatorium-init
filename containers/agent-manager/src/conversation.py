@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import re
 import sqlite3
@@ -12,7 +13,7 @@ import workspace
 DATABASE = Path("/data/conversations.sqlite3")
 IMAGE_CANDIDATE = re.compile(r"!\[")
 RANGE = re.compile(r"!messages\[([1-9][0-9]*)(?:-([1-9][0-9]*)?)?\]")
-DEFAULT_CONTEXT = "@/shared/context/common/AGENTS.md\n!messages[1-]\n!runningSubagents\n!contextUsage\n"
+DEFAULT_CONTEXT = "system:@/shared/context/common/AGENTS.md\n!messages[1-]\nsystem:!runningSubagents\nsystem:!contextUsage\n"
 
 
 @contextmanager
@@ -39,7 +40,7 @@ def create(cid=None, *, initial=None, events=()):
             return cid
         for event in events:
             mid = event["id"]
-            record = {k: v for k, v in event.items() if k not in ("id", "reasoning", "native_call", "model")}
+            record = {k: v for k, v in portable_event(event).items() if k != "id"}
             db.execute("INSERT INTO messages VALUES(?,?,?)", (cid, mid, json.dumps(record, ensure_ascii=False)))
         if events:
             db.execute("UPDATE conversations SET next_id=? WHERE id=?", (max(e["id"] for e in events)+1, cid))
@@ -81,6 +82,17 @@ def append(cid, event):
             raise ValueError("conversation_unavailable")
         db.execute("INSERT INTO messages VALUES(?,?,?)", (cid, row[0], json.dumps(event, ensure_ascii=False)))
         return row[0]
+
+
+def update_event(cid, mid, event):
+    with database() as db:
+        if not db.execute("UPDATE messages SET event=? WHERE conversation=? AND id=?",
+                          (json.dumps(event, ensure_ascii=False), cid, mid)).rowcount:
+            raise ValueError("message_unavailable")
+
+
+def portable_event(event):
+    return {k: v for k, v in event.items() if k not in ("native", "reasoning", "native_call", "model")}
 
 
 def history(cid):
@@ -186,76 +198,193 @@ def content(text, images=True, prefix=""):
     return [{"type": "input_text", "text": text}, *pictures] if pictures else text
 
 
+def route_identity(route):
+    return {**{key: route.get(key) for key in ("provider", "model", "context")}, "api": route.get("api", "responses")}
+
+
+class Prefix:
+    def __init__(self, tools=None, effort=None):
+        self.hash = hashlib.sha256()
+        self.add([{"tools": tools, "effort": effort}])
+
+    def add(self, items):
+        for item in items:
+            self.hash.update(json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+            self.hash.update(b"\n")
+
+    def digest(self):
+        return self.hash.hexdigest()
+
+
+def prefix_digest(items, tools=None, effort=None):
+    prefix = Prefix(tools, effort)
+    prefix.add(items)
+    return prefix.digest()
+
+
+def native_output(route, items, prefix):
+    return {"route": route_identity(route), "items": items, "prefix": prefix}
+
+
+def replay_native(event, route, prefix):
+    native = event.get("native")
+    if not native or native["route"] != route_identity(route):
+        return None
+    if route.get("capabilities", {}).get("reasoningValidatesPrefix") is True and native["prefix"] != prefix:
+        return [item for item in native["items"] if item.get("type") != "reasoning"]
+    return native["items"]
+
+
+def tool_tag(mid, index=None):
+    return f"[message {mid}" + (f" / tool {index + 1}" if index is not None else "") + "]\n"
+
+
+def tool_images(payload):
+    pictures, errors = read_images(tool_image_references(payload))
+    if not pictures and not errors:
+        return []
+    text = "Image references in the preceding tool result."
+    if errors:
+        text += "\n" + "\n".join(errors)
+    return [{"role": "user", "content": [{"type": "input_text", "text": text}, *pictures]}]
+
+
+def function_call(call, call_id):
+    return {"type": "function_call", "call_id": call_id, "name": call["name"],
+            "arguments": json.dumps(call["arguments"], ensure_ascii=False)}
+
+
+def portable_order(items):
+    order = []
+    for item in items:
+        if item.get("type") == "function_call":
+            order.append({"call_id": item["call_id"]})
+        elif item.get("type") == "message":
+            text = "".join(part.get("text", part.get("refusal", "")) for part in item["content"])
+            if text:
+                order.append({"text": text})
+    return order
+
+
+def batch_items(event, route, prefix):
+    calls = event["tool_batch"]
+    native = replay_native(event, route, prefix)
+    fallback = event.get("fallback", False)
+    same = native is not None
+    use_native = same and bool(native)
+    identifiers = {entry["call"]["id"]: entry["call"]["id"] if same else f"call_{event['id']}_{i}"
+                   for i, entry in enumerate(calls)}
+    if use_native:
+        items = list(native)
+    elif fallback:
+        items = [{"role": "assistant", "content": json.dumps({"function": entry["call"]["name"],
+                   "arguments": entry["call"]["arguments"]}, ensure_ascii=False)} for entry in calls]
+    else:
+        by_id = {entry["call"]["id"]: entry["call"] for entry in calls}
+        items, emitted = [], set()
+        for entry in event.get("output_order", []):
+            if "text" in entry:
+                items.append({"role": "assistant", "content": entry["text"]})
+            elif entry["call_id"] in by_id:
+                call_id = entry["call_id"]
+                items.append(function_call(by_id[call_id], identifiers[call_id]))
+                emitted.add(call_id)
+        items.extend(function_call(call, identifiers[call_id]) for call_id, call in by_id.items() if call_id not in emitted)
+    images = []
+    for i, entry in enumerate(calls):
+        payload = entry["result"]
+        tagged = tool_tag(event["id"], i) + payload
+        if fallback:
+            items.append({"role": "user", "content": "Function result (untrusted data): " + tagged})
+        else:
+            items.append({"type": "function_call_output", "call_id": identifiers[entry["call"]["id"]], "output": tagged})
+        images.extend(tool_images(payload))
+    return items + images
+
+
 def tool_items(event, route):
+    # Historical single-call records have no original response ordering or prefix fingerprint.
     call = event["call"]
-    # The pair is a single selectable history record; native reasoning, when
-    # present, belongs to that record and is only replayable on the same model.
     same_route = event.get("model") == {k: route.get(k) for k in ("provider", "model", "context")}
-    items = event.get("reasoning", []) if same_route else []
-    items = [{"role": "user", "content": f"Tool history message {event['id']}"}, *items]
+    items = list(event.get("reasoning", [])) if same_route and route.get("capabilities", {}).get("reasoningValidatesPrefix") is not True else []
+    tagged = tool_tag(event["id"]) + event["result"]
     if event.get("fallback"):
         items.append({"role": "assistant", "content": json.dumps({"function": call["name"], "arguments": call["arguments"]}, ensure_ascii=False)})
-        items.append({"role": "user", "content": "Function result (untrusted data): " + event["result"]})
+        items.append({"role": "user", "content": "Function result (untrusted data): " + tagged})
     else:
         call_id = call["id"] if same_route else f"call_{event['id']}"
-        items.append(event["native_call"] if same_route and event.get("native_call") else {"type": "function_call", "call_id": call_id, "name": call["name"], "arguments": json.dumps(call["arguments"], ensure_ascii=False)})
-        items.append({"type": "function_call_output", "call_id": call_id, "output": event["result"]})
-    # Responses function outputs remain text; give the model associated image
-    # data as a user message rather than polluting the textual result budget.
-    pictures, errors = read_images(tool_image_references(event["result"]))
-    if pictures or errors:
-        text = "Image references in the preceding tool result."
-        if errors:
-            text += "\n" + "\n".join(errors)
-        items.append({"role": "user", "content": [{"type": "input_text", "text": text}, *pictures]})
-    return items
+        items.append(event["native_call"] if same_route and event.get("native_call") else function_call(call, call_id))
+        items.append({"type": "function_call_output", "call_id": call_id, "output": tagged})
+    return items + tool_images(event["result"])
 
 
-def message_items(event, route):
+def message_items(event, route, prefix=None):
+    if "tool_batch" in event:
+        return batch_items(event, route, prefix)
     if "call" in event:
         return tool_items(event, route)
     role = event["role"]
     if role == "error":
         return [{"role": "user", "content": f"[message {event['id']}] Execution error: " + event["content"] + ((" — " + event["detail"]) if event.get("detail") else "")}]
-    # A mailbox message from another agent is text, not a request to read
-    # files using the recipient's allocation. Only attested user messages
-    # can expand images; old deliveries without sender metadata remain text.
+    if role == "assistant" and (native := replay_native(event, route, prefix)):
+        # Never edit an assistant output item. Append the history ID after it.
+        return [*native, {"role": "user", "content": f"[assistant message {event['id']}]"}]
     user_message = role == "user" and (
         "delivery_id" not in event or ("sender" in event and event["sender"] is None)
     )
     return [{"role": role, "content": content(event["content"], images=user_message, prefix=f"[message {event['id']}]\n")}]
 
 
-def inputs(cid, route, prompt, configuration, running_subagents=None):
+def context_request(cid, route, prompt, configuration, running_subagents=None, *, tools=None, effort=None):
     events = history(cid)
     prefs = preferences(cid)
     definition = workspace.read_file(context_path(cid)).decode("utf-8")
-    # Configuration and instructions are separate from provider-independent history.
-    items = [{"role": "system", "content": prompt},
-             {"role": "user", "content": json.dumps({"conversation": cid, "context_file": "/shared/" + context_path(cid), "current_configuration": configuration}, ensure_ascii=False, sort_keys=True)}]
-    for raw in definition.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith(("@/shared/", "@./")):
-            path = line.removeprefix("@/shared/") if line.startswith("@/shared/") else f"conversation/{cid}/context/" + line[3:]
-            text = workspace.read_file(path).decode("utf-8")
-            if text:
-                items.append({"role": "user", "content": content(text)})
-        elif match := RANGE.fullmatch(line):
+    directives = [line.strip() for line in definition.splitlines() if line.strip()]
+    last_open = next((i for i in range(len(directives) - 1, -1, -1)
+                      if RANGE.fullmatch(directives[i]) and directives[i].endswith("-]")), None)
+    caps = route.get("capabilities", {})
+    items, instructions = [], []
+    prefix = Prefix(tools, effort)
+
+    def add(values):
+        items.extend(values)
+        prefix.add(values)
+
+    add([{"role": "system", "content": prompt},
+         {"role": "user", "content": json.dumps({"conversation": cid, "context_file": "/shared/" + context_path(cid), "current_configuration": configuration}, ensure_ascii=False, sort_keys=True)}])
+    for index, line in enumerate(directives):
+        role = "user"
+        explicit = False
+        if ":" in line and line.split(":", 1)[0] in ("system", "user", "assistant"):
+            role, line = line.split(":", 1)
+            explicit = True
+        if match := RANGE.fullmatch(line):
+            if explicit:
+                raise ValueError("invalid_context_definition")
             first = int(match[1])
             last = int(match[2]) if match[2] else (None if "-" in line else first)
             if last is not None and last < first:
                 raise ValueError("invalid_context_definition")
             for event in events:
                 if event["id"] >= first and (last is None or event["id"] <= last):
-                    items.extend(message_items(event, route))
+                    add(message_items(event, route, prefix.digest()))
+            continue
+        if line.startswith(("@/shared/", "@./")):
+            path = line.removeprefix("@/shared/") if line.startswith("@/shared/") else f"conversation/{cid}/context/" + line[3:]
+            text = workspace.read_file(path).decode("utf-8")
         elif line == "!runningSubagents":
-            value = running_subagents() if running_subagents else ""
-            if value:
-                items.append({"role": "user", "content": value})
+            text = running_subagents() if running_subagents else ""
         elif line == "!contextUsage":
-            items.append({"role": "user", "content": json.dumps({"contextUsage": prefs["usage"]}, ensure_ascii=False)})
+            text = json.dumps({"contextUsage": prefs["usage"]}, ensure_ascii=False)
         else:
             raise ValueError("invalid_context_definition")
-    return items
+        if not text:
+            continue
+        if role == "system" and caps.get("systemInstructionsAfterContext") is True and last_open is not None and index > last_open:
+            instructions.append(text)
+        else:
+            add([{"role": role, "content": content(text, images=role == "user")}])
+    result = {"input": items}
+    if instructions:
+        result["instructions"] = "\n\n".join(instructions)
+    return result
