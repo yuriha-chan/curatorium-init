@@ -110,9 +110,9 @@ def selected_route():
     return None
 
 
-def request_inference(source, route, messages, tools=None, allow_tools=True, protocol=None, conversation=None, **options):
-    return providers.infer(route["provider"], route["model"], source, messages, tools,
-                           allow_tools, credential=route.get("credential"), protocol=protocol, conversation=conversation, **options)
+def request_inference(route, messages, tools=None, allow_tools=True, protocol=None, session=None, **options):
+    return providers.infer(route["provider"], route["model"], messages, tools,
+                           allow_tools, credential=route.get("credential"), protocol=protocol, session=session, **options)
 
 
 def configured_route(provider, model):
@@ -252,7 +252,7 @@ def inference_operation(source, request, *, on_text=None, cancellation=None):
     protocol = request["op"]
     field = "input" if protocol == "responses" else "messages"
     valid = valid_responses_input if protocol == "responses" else valid_chat_input
-    if (not {"op", field} <= set(request) <= {"op", field, "tools", "allow_tools", "route", "conversation", "effort", "stream", "instructions"} or
+    if (not {"op", field} <= set(request) <= {"op", field, "tools", "allow_tools", "route", "session", "effort", "stream", "instructions"} or
         not valid(request[field]) or type(request.get("allow_tools", True)) is not bool):
         return {"error": "invalid_messages"}
     effort = request.get("effort")
@@ -260,9 +260,9 @@ def inference_operation(source, request, *, on_text=None, cancellation=None):
         return {"error": "invalid_effort"}
     if "stream" in request and type(request["stream"]) is not bool:
         return {"error": "invalid_messages"}
-    conversation = request.get("conversation")
-    if conversation is not None and (not isinstance(conversation, str) or not conversation):
-        return {"error": "invalid_messages"}
+    session = request.get("session")
+    if session is not None and (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", session)):
+        return {"error": "invalid_session"}
     tools = request.get("tools")
     if tools is not None and not valid_tools(tools):
         return {"error": "invalid_tools"}
@@ -284,7 +284,7 @@ def inference_operation(source, request, *, on_text=None, cancellation=None):
         options["effort"] = effort
     if on_text is not None:
         options.update(on_text=on_text, cancellation=cancellation)
-    outcome = request_inference(source, route, request[field], tools, request.get("allow_tools", True), protocol, conversation, **options)
+    outcome = request_inference(route, request[field], tools, request.get("allow_tools", True), protocol, session, **options)
     return {"ok": outcome}
 
 
@@ -393,7 +393,7 @@ def operation(source, request):
     route = selected_route()
     if not route:
         return {"error": "credential_not_configured"}
-    outcome = request_inference(source, route, request["messages"])
+    outcome = request_inference(route, request["messages"])
     return {"ok": outcome["text"]}
 
 

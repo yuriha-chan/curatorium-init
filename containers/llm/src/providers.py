@@ -103,6 +103,14 @@ def host_id():
     return host["id"]
 
 
+def session_id():
+    record = read_file("session.json")
+    if not record:
+        record = {"id": str(uuid.uuid4())}
+        save_file("session.json", record)
+    return record["id"]
+
+
 def start_chatgpt(owner):
     global pending
     if not isinstance(owner, str) or not owner:
@@ -363,8 +371,7 @@ def go_token_record(response, client, previous=None):
         type(lifetime) is not int or lifetime <= 0 or str(response.get("token_type", "Bearer")).lower() != "bearer"):
         raise GoAuthError("go_invalid_token")
     return {"method": "oauth", "client_id": client, "access_token": access,
-            "refresh_token": refresh, "expires_at": int(time.time()) + lifetime, "org_id": org,
-            "sessions": previous["sessions"] if previous else {}}
+            "refresh_token": refresh, "expires_at": int(time.time()) + lifetime, "org_id": org}
 
 
 def go_headers(record):
@@ -488,7 +495,7 @@ def go_connect(key):
         raise GoAuthError("go_invalid_key")
     request_json("GET", GO + "/v1/usage", headers=bearer(key))
     go_pending = None
-    save_file("opencode-go.json", {"method": "key", "key": key, "sessions": {}})
+    save_file("opencode-go.json", {"method": "key", "key": key})
     return {"connected": True}
 
 
@@ -788,7 +795,7 @@ def endpoint_for(endpoint, protocol):
     raise InferenceError("protocol_not_supported")
 
 
-def infer(provider, model, source, messages, tools=None, allow_tools=True, credential=None, protocol=None, conversation=None, effort=None, on_text=None, cancellation=None, instructions=None):
+def infer(provider, model, messages, tools=None, allow_tools=True, credential=None, protocol=None, session=None, effort=None, on_text=None, cancellation=None, instructions=None):
     if protocol is None:
         protocol = "responses" if provider == "chatgpt" or (
             provider == "compatible" and credential and credential["endpoint"].endswith("/responses")) else "chat_completions"
@@ -810,17 +817,10 @@ def infer(provider, model, source, messages, tools=None, allow_tools=True, crede
             if protocol != "responses":
                 raise InferenceError("protocol_not_supported")
             url = RESOURCE + "/responses"
-            headers = {**bearer(chatgpt_access()), "Content-Type": "application/json"}
+            headers = {**bearer(chatgpt_access()), "Content-Type": "application/json", "session-id": session or session_id()}
         elif provider == "opencode-go":
             record = go_access()
-            if conversation is not None:
-                session = "ses_" + hashlib.sha256((source + ":" + conversation).encode()).hexdigest()[:32]
-            else:
-                if source not in record["sessions"]:
-                    record["sessions"][source] = "ses_" + uuid.uuid4().hex
-                    save_file("opencode-go.json", record)
-                session = record["sessions"][source]
-            headers = {**go_headers(record), "Content-Type": "application/json", "User-Agent": "Curatorium", "x-opencode-session": session}
+            headers = {**go_headers(record), "Content-Type": "application/json", "User-Agent": "Curatorium", "x-opencode-session": session or session_id()}
             url = endpoint_for(GO + "/openai/v1/chat/completions", protocol)
         elif provider == "compatible" and credential:
             headers = {**bearer(credential["token"]), "Content-Type": "application/json"}

@@ -174,7 +174,7 @@ def run(token):
                         update(partial=STATE["partial"] + frame["text"])
                     elif frame["event"] == "usage":
                         update(usage=frame["usage"])
-            outcome = dialogue_turn(read_inputs, route, config, parent, str(cid), effort=prefs["effort"], emit=emit,
+            outcome = dialogue_turn(read_inputs, route, config, parent, effort=prefs["effort"], emit=emit,
                                     cancellation=token, on_event=lambda e:conversation.append(cid,e),
                                     on_update=lambda mid,e:conversation.update_event(cid,mid,e),
                                     on_usage=lambda value:conversation.usage(cid,value),

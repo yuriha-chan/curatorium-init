@@ -292,7 +292,7 @@ def compression_instructions(route):
     return {"ok": {"capabilities": caps, "instructions": common}}
 
 
-def dialogue_turn(read_inputs, route, context, parent, conversation, *, effort=None, emit=None, cancellation=None, on_event=None, on_update=None, on_usage=None, extra_tools=(), dispatch=None):
+def dialogue_turn(read_inputs, route, context, parent, *, session=None, effort=None, emit=None, cancellation=None, on_event=None, on_update=None, on_usage=None, extra_tools=(), dispatch=None):
     events = []
     proposals = []
     def record(event):
@@ -302,7 +302,9 @@ def dialogue_turn(read_inputs, route, context, parent, conversation, *, effort=N
     while True:
         if cancellation:
             cancellation.check()
-        request = {"op": "responses", "route": route, **read_inputs(), "conversation": conversation, "tools": tools}
+        request = {"op": "responses", "route": route, **read_inputs(), "tools": tools}
+        if session is not None:
+            request["session"] = session
         prefix = history_store.prefix_digest(request["input"], tools, effort)
         if effort is not None:
             request["effort"] = effort
