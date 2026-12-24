@@ -199,7 +199,7 @@ def review(proposal_id, language=None, length=None, commit=None, include_related
 
 
 READ = {"remotes", "remote_files", "secret_list", "status", "proposals", "audit", "definition", "proposal", "provider_status", "provider_models", "credential_status", "task_history", "task_revision"}
-ADMIN = {"remote_register", "remote_remove", "remote_fetch", "remote_propose", "merge_proposal", "thread_comment", "secret_set", "secret_consumers", "secret_delete", "propose", "apply_changes", "review", "decide", "rollback_task", "provider_select", "provider_disconnect",
+ADMIN = {"remote_register", "remote_remove", "remote_fetch", "remote_propose", "merge_proposal", "thread_comment", "secret_set", "secret_consumers", "secret_delete", "propose", "apply_changes", "review", "decide", "rollback_task", "provider_select", "auxiliary_select", "provider_disconnect",
          "go_connect", "go_oauth_begin", "go_oauth_poll", "go_oauth_cancel", "oauth_begin", "oauth_finish", "credential_set", "credential_delete", "credential_check"}
 
 
@@ -247,7 +247,7 @@ def handle(request):
     if op == "decide":
         return rpc(op, id=request.get("id"), commit=request.get("commit"), approve=request.get("approve"), review_digest=request.get("review_digest"), expected_epoch=request.get("expected_epoch"))
     fields = {
-        "provider_status": (), "provider_models": ("provider",), "provider_select": ("provider", "model"),
+        "provider_status": (), "provider_models": ("provider",), "provider_select": ("provider", "model"), "auxiliary_select": ("provider", "model"),
         "provider_disconnect": ("provider",), "go_connect": ("key",),
         "go_oauth_begin": (), "go_oauth_poll": ("id",), "go_oauth_cancel": ("id",),
         "oauth_begin": (), "oauth_finish": ("callback",), "credential_set": ("token", "endpoint", "model"),

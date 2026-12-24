@@ -436,6 +436,14 @@ def agent_operation(owner, request, client):
         if owner["parent"] is not None:
             result(deliver(owner["parent"],owner["id"],"question",text,question_id=qid,options=options))
         return {"ok":{"wait":{"kind":"answer","id":qid,"question":{"id":qid,"text":text,"options":options}}}}
+    if op == "suggest_title":
+        title = request.get("title")
+        if not isinstance(title, str) or not title.strip():
+            return {"error": "invalid_title"}
+        with database() as db:
+            changed = db.execute("UPDATE agents SET title=? WHERE id=? AND title=?",
+                                 (title.strip(), owner["id"], f"会話 {owner['id']}")).rowcount
+        return {"ok": bool(changed)}
     if op == "report":
         state = request.get("state")
         if state not in ("running","waiting","idle","failed","cancelled"):
@@ -510,6 +518,13 @@ def user_operation(request, client):
         return {"ok":{"messages":[],"state":row["state"],"provisioning":True,"activity":"実行環境を生成中" if row["state"] == "creating" else "実行環境の生成に失敗: "+row["setup"].get("error",""),"active":None,"selection":None,"effort":None}}
     if op == "fork":
         return fork(row,request)
+    if op == "conversation_rename":
+        title = request.get("title")
+        if not isinstance(title, str) or not title.strip():
+            return {"error": "invalid_title"}
+        with database() as db:
+            db.execute("UPDATE agents SET title=? WHERE id=?", (title.strip(), row["id"]))
+        return {"ok": True}
     if op == "conversation_delete":
         return destroy(row)
     if op == "retry_create" and row["state"] == "failed" and row["setup"]:

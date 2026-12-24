@@ -14,7 +14,7 @@ from model_capabilities import capabilities
 CREDENTIAL = Path("/data/credential.json")
 MODEL_ROUTES = {}
 ADMIN_OPERATIONS = frozenset((
-    "provider_status", "provider_models", "provider_select", "provider_disconnect",
+    "provider_status", "provider_models", "provider_select", "auxiliary_select", "provider_disconnect",
     "go_connect", "go_oauth_begin", "go_oauth_poll", "go_oauth_cancel",
     "oauth_begin", "oauth_finish", "credential_set", "credential_delete", "credential_status", "credential_check",
 ))
@@ -170,6 +170,13 @@ def available_models():
         {"provider": active["provider"], "model": active["model"]} if active else None)}
 
 
+def auxiliary_route(source):
+    if not model_authority(source):
+        raise providers.InferenceError("denied")
+    selected = providers.read_file("auxiliary-provider.json")
+    return resolve_model(source, selected)
+
+
 def resolve_model(source, selection, api="responses"):
     if api not in ("responses", "chat_completions"):
         raise providers.InferenceError("protocol_not_supported")
@@ -281,6 +288,8 @@ def operation(source, request):
         if not model_authority(source):
             return {"error": "denied"}
         return {"ok": resolve_model(source, request.get("selection"), request.get("api", "responses"))}
+    if op == "resolve_auxiliary_model":
+        return {"ok": auxiliary_route(source)}
     if op == "model_capabilities":
         if not model_authority(source) or not isinstance(request.get("api"), str) or request["api"] not in ("responses", "chat_completions", "messages", "generate_content"):
             return {"error": "denied"}
@@ -291,13 +300,18 @@ def operation(source, request):
         if not model_authority(source):
             return {"error": "denied"}
         return {"ok": available_models()}
-    if op in ("provider_status", "provider_models", "provider_select", "provider_disconnect", "go_connect", "go_oauth_begin", "go_oauth_poll", "go_oauth_cancel", "oauth_begin", "oauth_finish"):
+    if op in ("provider_status", "provider_models", "provider_select", "auxiliary_select", "provider_disconnect", "go_connect", "go_oauth_begin", "go_oauth_poll", "go_oauth_cancel", "oauth_begin", "oauth_finish"):
         if op == "provider_status":
-            return {"ok": providers.status()}
+            return {"ok": {**providers.status(), "auxiliary": providers.read_file("auxiliary-provider.json")}}
         if op == "provider_models":
             return {"ok": providers.models(request.get("provider"))}
         if op == "provider_select":
             providers.select(request.get("provider"), request.get("model"))
+            return {"ok": True}
+        if op == "auxiliary_select":
+            selection = {"provider": request.get("provider"), "model": request.get("model")}
+            resolve_model("root", selection)
+            providers.save_file("auxiliary-provider.json", selection)
             return {"ok": True}
         if op == "oauth_begin":
             return {"ok": providers.start_chatgpt(request.get("owner"))}
@@ -327,6 +341,9 @@ def operation(source, request):
         active = providers.read_file("active-provider.json")
         if active and active["provider"] == provider:
             (Path("/data") / "active-provider.json").unlink(missing_ok=True)
+        auxiliary = providers.read_file("auxiliary-provider.json")
+        if auxiliary and auxiliary["provider"] == provider:
+            (Path("/data") / "auxiliary-provider.json").unlink(missing_ok=True)
         return {"ok": value}
     if op in ("credential_set", "credential_delete", "credential_status", "credential_check"):
         if op == "credential_check":
@@ -335,6 +352,9 @@ def operation(source, request):
         if op == "credential_delete":
             invalidate_routes("compatible")
             CREDENTIAL.unlink(missing_ok=True)
+            auxiliary = providers.read_file("auxiliary-provider.json")
+            if auxiliary and auxiliary["provider"] == "compatible":
+                (Path("/data") / "auxiliary-provider.json").unlink(missing_ok=True)
             return {"ok": True}
         if op == "credential_status":
             current = read_credential()
@@ -356,6 +376,9 @@ def operation(source, request):
         os.replace(temp, CREDENTIAL)
         invalidate_routes("compatible")
         (providers.DATA / "active-provider.json").unlink(missing_ok=True)
+        auxiliary = providers.read_file("auxiliary-provider.json")
+        if auxiliary and auxiliary["provider"] == "compatible":
+            (Path("/data") / "auxiliary-provider.json").unlink(missing_ok=True)
         return {"ok": True}
     if op != "complete":
         return {"error": "unknown_operation"}
