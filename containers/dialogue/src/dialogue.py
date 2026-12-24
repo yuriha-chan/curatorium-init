@@ -45,7 +45,7 @@ def handle(request, client=None):
     if op == "watch" and client is not None:
         return watch(payload,client)
     if op in ("projects","project_create","conversations","conversation_create","conversation_rename","history","conversation_settings",
-              "clear_history","cancel","workspace_list","workspace_get","workspace_put","fork","steer","answer","retry_create","conversation_delete"):
+              "cancel","workspace_list","workspace_get","workspace_put","fork","steer","answer","retry_create","conversation_delete"):
         return service("agent-manager",payload)
     return {"error":"unknown_operation"}
 

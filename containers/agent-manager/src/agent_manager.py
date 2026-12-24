@@ -534,7 +534,7 @@ def user_operation(request, client):
     if row["state"] == "creating" or row["state"] == "failed" and row["setup"]:
         return {"error":"agent_creating" if row["state"] == "creating" else "agent_creation_failed"}
     addr = agent_name(row["id"])
-    if op in ("history","conversation_settings","clear_history","cancel","submit"):
+    if op in ("history","conversation_settings","cancel","submit"):
         return service(addr,{k:v for k,v in request.items() if k != "conversation"})
     if op == "watch":
         return stream_service(addr,{"op":"watch","request_id":request.get("request_id")},client)

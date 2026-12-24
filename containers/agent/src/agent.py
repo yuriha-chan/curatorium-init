@@ -7,7 +7,6 @@ from pathlib import Path
 
 import agent_tools
 import conversation
-import workspace
 from dialogue_tools import PROMPT, dialogue_turn, tools_for
 from sdk import Cancellation, Cancelled, rpc, result, service, serve, write, cancel_on_disconnect
 
@@ -58,6 +57,12 @@ def subagents():
     states = [f'{a["id"]}{a["state"][0]}' for a in reply["ok"]
               if a["relation"] == "child" and a["state"] in ("running","waiting","creating")]
     return "Subagents: " + " ".join(states) if states else ""
+
+
+def announce_scope(scope):
+    text = "Current agent scope (supersedes earlier agent_scope messages):\n" + json.dumps(scope, ensure_ascii=False, sort_keys=True)
+    if not any(e.get("kind") == "agent_scope" and e.get("content") == text for e in conversation.history(scope["id"])):
+        conversation.append(scope["id"], {"role":"system", "kind":"agent_scope", "content":text})
 
 
 def history():
@@ -156,7 +161,7 @@ def run(token):
             def read_inputs():
                 with LOCK:
                     update(seen=STATE["inbox"])
-                    return conversation.context_request(cid, route, PROMPT, {**config,"agent_scope":SCOPE}, subagents,
+                    return conversation.context_request(cid, route, PROMPT, subagents,
                                                         tools=tools_for(config, agent_tools.TOOLS), effort=prefs["effort"])
             def emit(frame):
                 token.check()
@@ -298,6 +303,7 @@ def handle(source, request, client=None):
             conversation.configure(scope["id"], request.get("selection"), request.get("effort"))
             save(IDENTITY, scope)
             SCOPE = scope
+            announce_scope(scope)
             update(state="idle")
         return {"ok":True}
     if SCOPE is None:
@@ -314,13 +320,6 @@ def handle(source, request, client=None):
         if not valid_selection(selection, effort):
             return {"error":"invalid_model"}
         conversation.configure(cid, selection, effort)
-        return {"ok":True}
-    if op == "clear_history":
-        with LOCK:
-            if STATE["active"]:
-                return {"error":"conversation_busy"}
-            conversation.clear(cid)
-            workspace.write_file(conversation.context_path(cid), SCOPE["default_context"].encode())
         return {"ok":True}
     if op == "submit":
         first = False
@@ -371,6 +370,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     if IDENTITY.exists():
         SCOPE = json.loads(IDENTITY.read_text())
+        announce_scope(SCOPE)
         if RUN.exists():
             STATE = json.loads(RUN.read_text())
         if STATE["state"] == "running":

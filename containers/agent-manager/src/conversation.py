@@ -101,14 +101,6 @@ def history(cid):
             "SELECT id,event FROM messages WHERE conversation=? ORDER BY id", (cid,))]
 
 
-def clear(cid):
-    with database() as db:
-        if not db.execute("UPDATE conversations SET usage=NULL WHERE id=?", (cid,)).rowcount:
-            raise ValueError("conversation_unavailable")
-        db.execute("DELETE FROM messages WHERE conversation=?", (cid,))
-        workspace.write_file(context_path(cid), DEFAULT_CONTEXT.encode())
-
-
 class WorkspaceMarkdown(MarkdownIt):
     def normalizeLink(self, url):
         # Destinations denote literal shared filesystem paths, not network URLs.
@@ -335,7 +327,7 @@ def message_items(event, route, prefix=None):
     return [{"role": role, "content": content(event["content"], images=user_message, prefix=f"[message {event['id']}]\n")}]
 
 
-def context_request(cid, route, prompt, configuration, running_subagents=None, *, tools=None, effort=None):
+def context_request(cid, route, prompt, running_subagents=None, *, tools=None, effort=None):
     events = history(cid)
     prefs = preferences(cid)
     definition = workspace.read_file(context_path(cid)).decode("utf-8")
@@ -351,7 +343,7 @@ def context_request(cid, route, prompt, configuration, running_subagents=None, *
         prefix.add(values)
 
     add([{"role": "system", "content": prompt},
-         {"role": "user", "content": json.dumps({"conversation": cid, "context_file": "/shared/" + context_path(cid), "current_configuration": configuration}, ensure_ascii=False, sort_keys=True)}])
+         {"role": "user", "content": json.dumps({"conversation": cid, "context_file": "/shared/" + context_path(cid)}, ensure_ascii=False, sort_keys=True)}])
     for index, line in enumerate(directives):
         role = "user"
         explicit = False
