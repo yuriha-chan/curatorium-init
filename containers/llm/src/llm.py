@@ -18,6 +18,7 @@ ADMIN_OPERATIONS = frozenset((
     "go_connect", "go_oauth_begin", "go_oauth_poll", "go_oauth_cancel",
     "oauth_begin", "oauth_finish", "credential_set", "credential_delete", "credential_status", "credential_check",
 ))
+CATALOG_OPERATIONS = frozenset(("available_models",))
 
 
 def read_credential():
@@ -31,9 +32,16 @@ def model_authority(source):
     return source in ("root", "dialogue") or source.startswith("agent/")
 
 
+def authorized(source, op, scopes):
+    if op in ADMIN_OPERATIONS:
+        return "admin" in scopes
+    if op in CATALOG_OPERATIONS:
+        return "catalog" in scopes or ("basic" in scopes and model_authority(source))
+    return "basic" in scopes
+
+
 def handle(source, request, client=None, *, scopes=("basic",)):
-    required = "admin" if request.get("op") in ADMIN_OPERATIONS else "basic"
-    if required not in scopes:
+    if not authorized(source, request.get("op"), scopes):
         return {"error": "denied"}
     try:
         if client is not None and request.get("op") == "responses" and request.get("stream") is True:
@@ -60,7 +68,7 @@ def handle(source, request, client=None, *, scopes=("basic",)):
     except providers.GoAuthError as error:
         return {"error": str(error)}
     except OSError:
-        if required == "admin" and request.get("op") in ("oauth_begin", "oauth_finish"):
+        if request.get("op") in ("oauth_begin", "oauth_finish"):
             return {"error": "chatgpt_storage_failed"}
         return {"error": "provider_unreachable"}
     except Cancelled:
@@ -297,8 +305,6 @@ def operation(source, request):
         route = resolve_model(source, request.get("selection"), api if api in ("responses", "chat_completions") else "responses")
         return {"ok": capabilities(route["provider"], api, route["model"])}
     if op == "available_models":
-        if not model_authority(source):
-            return {"error": "denied"}
         return {"ok": available_models()}
     if op in ("provider_status", "provider_models", "provider_select", "auxiliary_select", "provider_disconnect", "go_connect", "go_oauth_begin", "go_oauth_poll", "go_oauth_cancel", "oauth_begin", "oauth_finish"):
         if op == "provider_status":
