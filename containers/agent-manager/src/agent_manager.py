@@ -537,7 +537,7 @@ def user_operation(request, client):
     if op in ("history","conversation_settings","cancel","submit"):
         return service(addr,{k:v for k,v in request.items() if k != "conversation"})
     if op == "watch":
-        return stream_service(addr,{"op":"watch","request_id":request.get("request_id")},client)
+        return stream_service(addr,{"op":"watch","request_id":request.get("request_id"),"after_message":request.get("after_message")},client)
     if op == "steer":
         return deliver(row["id"],None,"steer",request.get("text"))
     if op == "answer":

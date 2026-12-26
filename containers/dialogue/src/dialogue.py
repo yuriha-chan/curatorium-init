@@ -40,7 +40,7 @@ def handle(request, client=None):
         if "error" in reply:
             return reply
         if client is not None and request.get("stream") is True:
-            return watch({"op":"watch","conversation":request.get("conversation"),"request_id":reply["ok"]},client)
+            return watch({"op":"watch","conversation":request.get("conversation"),"request_id":reply["ok"],"after_message":request.get("after_message")},client)
         return reply
     if op == "watch" and client is not None:
         return watch(payload,client)

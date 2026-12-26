@@ -95,10 +95,42 @@ def portable_event(event):
     return {k: v for k, v in event.items() if k not in ("native", "reasoning", "native_call", "model")}
 
 
+def agent_message(event):
+    return event.get("role") == "user" and type(event.get("sender")) is int
+
+
+def tool_output_message(mid, output_order):
+    text = "\n\n".join(part["text"] for part in output_order if "text" in part)
+    if text:
+        return {"id": mid, "role": "assistant", "content": text}
+
+
+def display_message(event):
+    if "tool_batch" in event:
+        return tool_output_message(event["id"], event.get("output_order", []))
+    if event.get("role") in ("user", "assistant", "error"):
+        message = portable_event(event)
+        if agent_message(event):
+            message["role"] = "agent"
+        return message
+
+
 def history(cid):
     with database() as db:
         return [{"id": mid, **json.loads(event)} for mid, event in db.execute(
             "SELECT id,event FROM messages WHERE conversation=? ORDER BY id", (cid,))]
+
+
+def tool_output_messages(cid, *, after, through):
+    with database() as db:
+        rows = db.execute("""
+            SELECT id, json_extract(event, '$.output_order') FROM messages
+            WHERE conversation = ? AND id > ? AND id <= ?
+              AND json_type(event, '$.tool_batch') = 'array'
+            ORDER BY id
+        """, (cid, after, through))
+        return [message for mid, output_order in rows
+                if (message := tool_output_message(mid, json.loads(output_order) if output_order else []))]
 
 
 class WorkspaceMarkdown(MarkdownIt):
@@ -251,8 +283,9 @@ def portable_order(items):
     for item in items:
         if item.get("type") == "function_call":
             order.append({"call_id": item["call_id"]})
-        elif item.get("type") == "message":
-            text = "".join(part.get("text", part.get("refusal", "")) for part in item["content"])
+        elif item.get("type") == "message" and item.get("role") == "assistant":
+            text = "".join(part["text"] if part["type"] == "output_text" else part["refusal"]
+                           for part in item["content"] if part.get("type") in ("output_text", "refusal"))
             if text:
                 order.append({"text": text})
     return order

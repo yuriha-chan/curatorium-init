@@ -360,12 +360,12 @@ def dialogue_turn(read_inputs, route, context, parent, *, session=None, effort=N
             record({"role": "assistant", "content": answer["text"], "native": native, **({"proposal_ids": proposals} if proposals else {})})
             return {"ok": {"text": answer["text"], "events": events,
                            "proposal_ids": proposals, **({"proposal_id": proposals[0]} if proposals else {})}}
-        if emit:
-            emit({"event": "text", "text": ""})
         batch = {"tool_batch": [{"call": call, "result": '{"error":"tool_result_unavailable"}'} for call in answer["calls"]],
                  "native": native, "fallback": bool(answer.get("fallback")),
                  "output_order": history_store.portable_order(native["items"]) if not answer.get("fallback") else []}
         mid = record(batch) if on_update else None
+        if emit:
+            emit({"event": "text", "text": ""})
         for index, call in enumerate(answer["calls"]):
             if cancellation:
                 cancellation.check()
