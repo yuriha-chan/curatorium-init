@@ -1,4 +1,8 @@
+import base64
 import json
+import os
+import secrets
+import shlex
 from pathlib import Path
 
 from sdk import rpc, service, result, Cancelled
@@ -130,8 +134,8 @@ TOOLS = [
      "parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":False}},
     {"name": "remote_files", "description": "List or read a fetched remote repository configuration file.",
      "parameters":{"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"}},"required":["name"],"additionalProperties":False}},
-    {"name": "remote_propose", "description": "Propose a semantic Git merge with a fetched registered branch. If conflicts are returned, resolutions maps conflict paths to local or remote.",
-     "parameters":{"type":"object","properties":{"name":{"type":"string"},"resolutions":{"type":"object","additionalProperties":{"enum":["local","remote"]}}},"required":["name"],"additionalProperties":False}},
+    {"name": "remote_propose", "description": "Create a configuration merge candidate for review. For a Shell merge, pass the prepared approved_head and remote_commit, a merge_commit with those two parents in that order, and merge_bundle_file, the /shared-relative path to a Git bundle containing it. Otherwise, pass only name and optionally resolutions (conflict path to local or remote).",
+     "parameters":{"type":"object","properties":{"name":{"type":"string"},"resolutions":{"type":"object","additionalProperties":{"enum":["local","remote"]}},"approved_head":{"type":"string"},"remote_commit":{"type":"string"},"merge_commit":{"type":"string"},"merge_bundle_file":{"type":"string"}},"required":["name"],"additionalProperties":False}},
     {"name": "merge_proposal", "description": "Create a new integrated candidate on a stale thread. Optional per-conflict path resolutions local or remote.",
      "parameters":{"type":"object","properties":{"id":{"type":"string"},"commit":{"type":"string"},"resolutions":{"type":"object","additionalProperties":{"enum":["local","remote"]}}},"required":["id"],"additionalProperties":False}},
     {"name": "service", "description": "Call a running service only if the caller has a grant and the service's approved JSON protocol is declared. Follow that protocol and never send credentials.",
@@ -151,6 +155,39 @@ INSTANCE_TOOLS = [
     {"name": "destroy_instance", "description": "Remove an instance and its private /data using the common destroy_instance privilege. Do not call unless the user requested or authorized this deletion.",
      "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": False}}
 ]
+
+
+def prepare_distribution_merge(cid, name, commit):
+    checkout_path = f"conversation/{cid}/workspace/distribution-merge-{secrets.token_hex(8)}"
+    directory, _ = workspace.file_path(checkout_path)
+    reply = rpc("remote_merge_prepare", name=name, remote_commit=commit)
+    if "ok" not in reply:
+        return reply
+    prepared = reply["ok"]
+    filename = ".distribution-" + secrets.token_hex(16) + ".bundle"
+    bundle_path = f"{directory}/{filename}" if directory else filename
+    workspace.write_file(bundle_path, base64.b64decode(prepared["bundle"], validate=True))
+    source = shlex.quote(os.path.join(workspace.ROOT, bundle_path))
+    checkout = shlex.quote(os.path.join(workspace.ROOT, checkout_path))
+    try:
+        request = {"op": "run", "title": "配信統合用の Git ディレクトリを作成",
+                   "command": "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null; "
+                              f"git -c core.hooksPath=/dev/null clone --branch approved -- {source} {checkout} && "
+                              f"git -C {checkout} branch --no-track distribution refs/remotes/origin/distribution && "
+                              f"git -C {checkout} remote remove origin"}
+        shell = service("agent-manager", {"op": "shell", "request": request})
+    finally:
+        with workspace.directory(directory) as fd:
+            try:
+                os.unlink(filename, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+    if "ok" not in shell:
+        return shell
+    if shell["ok"].get("exit_code") != 0:
+        return {"error": "remote_merge_checkout_failed", "detail": shell["ok"].get("stderr", "")}
+    return {"ok": {"path": checkout_path, "approved_head": prepared["approved_head"],
+                   "remote_commit": prepared["remote_commit"]}}
 
 
 def call_tool(tool, args, context, parent, cancellation=None):
@@ -238,7 +275,18 @@ def call_tool(tool, args, context, parent, cancellation=None):
         return rpc(tool)
     if tool == "remote_fetch" and set(args) == {"name"}:
         return service("git-fetch", {"op":"fetch","name":args["name"]}, parent=parent, **options)
-    if tool in ("thread_comment","remote_files","remote_propose","merge_proposal"):
+    if tool == "remote_propose":
+        if not isinstance(args.get("name"), str):
+            return {"error": "invalid_tool_arguments"}
+        if set(args) <= {"name", "resolutions"}:
+            return rpc(tool, **args, parent=parent)
+        if set(args) == {"name", "approved_head", "remote_commit", "merge_commit", "merge_bundle_file"}:
+            bundle = base64.b64encode(workspace.read_file(args["merge_bundle_file"])).decode("ascii")
+            return rpc(tool, name=args["name"], approved_head=args["approved_head"],
+                       remote_commit=args["remote_commit"], merge_commit=args["merge_commit"],
+                       merge_bundle=bundle, parent=parent)
+        return {"error": "invalid_tool_arguments"}
+    if tool in ("thread_comment","remote_files","merge_proposal"):
         return rpc(tool, **args)
     if tool == "propose" and set(args) <= {"changes", "message", "title", "include_sdk", "thread"}:
         changes = args.get("changes")

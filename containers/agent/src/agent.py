@@ -8,7 +8,7 @@ from pathlib import Path
 
 import agent_tools
 import conversation
-from dialogue_tools import PROMPT, dialogue_turn, tools_for
+from dialogue_tools import PROMPT, dialogue_turn, prepare_distribution_merge, tools_for
 from sdk import Cancellation, Cancelled, rpc, result, service, serve, write, cancel_on_disconnect
 
 IDENTITY = Path("/data/agent.json")
@@ -348,6 +348,8 @@ def handle(source, request, client=None):
     if SCOPE is None:
         return {"error":"agent_not_initialized"}
     cid = SCOPE["id"]
+    if op == "prepare_distribution_merge":
+        return prepare_distribution_merge(cid, request["name"], request["commit"])
     if op == "history":
         with LOCK:
             return {"ok":history()}

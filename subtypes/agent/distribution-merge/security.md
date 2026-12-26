@@ -1,0 +1,1 @@
+Marks distribution conflict resolution and candidate submission. Adds no authority and does not receive administrator credentials.
