@@ -328,12 +328,14 @@ def message_items(event, route, prefix=None):
 
 
 def context_request(cid, route, prompt, running_subagents=None, *, tools=None, effort=None):
-    events = history(cid)
-    prefs = preferences(cid)
     definition = workspace.read_file(context_path(cid)).decode("utf-8")
     directives = [line.strip() for line in definition.splitlines() if line.strip()]
     last_open = next((i for i in range(len(directives) - 1, -1, -1)
                       if RANGE.fullmatch(directives[i]) and directives[i].endswith("-]")), None)
+    if last_open is None:
+        raise ValueError("missing_open_message_range")
+    events = history(cid)
+    prefs = preferences(cid)
     caps = route.get("capabilities", {})
     items, instructions = [], []
     prefix = Prefix(tools, effort)
@@ -372,7 +374,7 @@ def context_request(cid, route, prompt, running_subagents=None, *, tools=None, e
             raise ValueError("invalid_context_definition")
         if not text:
             continue
-        if role == "system" and caps.get("systemInstructionsAfterContext") is True and last_open is not None and index > last_open:
+        if role == "system" and caps.get("systemInstructionsAfterContext") is True and index > last_open:
             instructions.append(text)
         else:
             add([{"role": role, "content": content(text, images=role == "user")}])

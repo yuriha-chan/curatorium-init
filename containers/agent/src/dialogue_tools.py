@@ -18,6 +18,7 @@ Your /shared mounts are scoped to your agent, explicitly shared project and atta
 Use the shell to read and edit your own context directory and assigned work area; shell defaults to your own instance.
 The context_file in the input identifies the definition. Each line is @/shared/<text file>, @./<own context file>,
 !messages[ID-ID], !messages[ID-], !messages[ID], !runningSubagents, or !contextUsage.
+Include at least one unprefixed open message range (!messages[ID-]) or the definition is rejected.
 Prefix file or dynamic directives with system:, user:, or assistant: to specify their role; without a prefix they are user data.
 History ranges retain the recorded roles. Put persistent system instructions before the history, and dynamic system
 directives after the final open history range. Native assistant message IDs follow the output; tool history IDs are in
