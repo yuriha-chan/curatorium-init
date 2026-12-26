@@ -17,6 +17,7 @@ TOOLS = [
     tool("question","Ask the parent (or user for a main agent) and wait for an answer.",{"text":STRING,"options":{"type":"array","items":STRING}},("text",)),
     tool("cancel_agent","Cancel a child agent's current task, not its history.",{"id":ID},("id",)),
     tool("shell_create","Allocate another isolated shell with the same approved storage scope, or no shared mounts. Returns its handle.",{"title":STRING,"shared":{"type":"boolean"},"subtype":{"type":["string","null"]}},("title",)),
+    tool("shell_sleep_policy","Get or set an owned shell’s sleep policy: idle (default; sleep after a grace period), keep_awake (stay running), or immediate (skip the grace period). The shell applies its policy after handling a request. Sleeping stops detached processes.",{"policy":{"type":"string","enum":["keep_awake","idle","immediate"],"description":"Sleep policy to store in the shell; omit to read the current policy."},"instance":{"type":"string","description":"Optional additional shell handle allocated to this agent; omission uses its dedicated shell."}}),
 ]
 
 def dispatch(name, args, parent, cancellation):

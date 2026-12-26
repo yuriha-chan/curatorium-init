@@ -4,10 +4,14 @@ import selectors
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 from sdk import serve, rpc
 
 DEFAULT_TIMEOUT_SECONDS = 60
+SLEEP_POLICY = Path("/data/sleep_policy")
+DEFAULT_SLEEP_POLICY = "idle"
+SLEEP_POLICIES = ("keep_awake", "idle", "immediate")
 
 
 def execute(command, cwd, client=None, *, timeout_seconds=DEFAULT_TIMEOUT_SECONDS):
@@ -57,9 +61,38 @@ def execute(command, cwd, client=None, *, timeout_seconds=DEFAULT_TIMEOUT_SECOND
             **{key: value.decode("utf-8", errors="replace") for key, value in output.items()}}
 
 
+def read_sleep_policy():
+    try:
+        value = SLEEP_POLICY.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return DEFAULT_SLEEP_POLICY
+    return value if value in SLEEP_POLICIES else DEFAULT_SLEEP_POLICY
+
+
+def write_sleep_policy(policy):
+    tmp = SLEEP_POLICY.with_name(SLEEP_POLICY.name + ".tmp")
+    tmp.write_text(policy, encoding="utf-8")
+    os.replace(tmp, SLEEP_POLICY)
+
+
+def apply_sleep_policy():
+    policy = read_sleep_policy()
+    if policy != "keep_awake":
+        rpc("sleep", now=policy == "immediate")
+
+
 def handle(source, request, client=None):
     if source != "agent-manager":
         return {"error": "denied"}
+    if request.get("op") == "sleep_policy":
+        if not set(request) <= {"op", "policy"}:
+            return {"error": "invalid_sleep_policy"}
+        if "policy" in request:
+            policy = request["policy"]
+            if policy not in SLEEP_POLICIES:
+                return {"error": "invalid_sleep_policy"}
+            write_sleep_policy(policy)
+        return {"ok": {"policy": read_sleep_policy()}}
     command = request.get("command")
     if not set(request) <= {"op", "command", "timeout_seconds", "title"} or request["op"] != "run" or not isinstance(command, str) or not command or "\x00" in command:
         return {"error": "invalid_command"}
@@ -85,4 +118,4 @@ def handle(source, request, client=None):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    serve(lambda identity, request, client: handle(identity["type"], request, client), pass_socket=True)
+    serve(lambda identity, request, client: handle(identity["type"], request, client), pass_socket=True, after_request=apply_sleep_policy)

@@ -15,6 +15,7 @@ DB = Path("/data/agents.sqlite3")
 CREATING = set()
 DELIVERING = set()
 LOCK = threading.Lock()
+SLEEP_POLICIES = ("keep_awake", "idle", "immediate")
 
 
 @contextmanager
@@ -399,17 +400,22 @@ def stream_service(target, request, client):
     return service(target,request,on_frame=lambda frame:write(client,frame),cancellation=cancellation)
 
 
+def owned_shell(owner, instance):
+    if not instance:
+        return shell_name(owner["id"]), None
+    if not isinstance(instance,str) or not re.fullmatch(r"s-[1-9][0-9]*",instance):
+        return None, {"error":"shell_denied"}
+    extra = int(instance[2:])
+    with database() as db:
+        if not db.execute("SELECT 1 FROM shells WHERE id=? AND agent=?", (extra,owner["id"])).fetchone():
+            return None, {"error":"shell_denied"}
+    return shell_name(owner["id"],extra), None
+
+
 def run_shell(owner, request, client):
-    instance = request.get("instance")
-    target = shell_name(owner["id"])
-    if instance:
-        if not isinstance(instance,str) or not re.fullmatch(r"s-[1-9][0-9]*",instance):
-            return {"error":"shell_denied"}
-        extra = int(instance[2:])
-        with database() as db:
-            if not db.execute("SELECT 1 FROM shells WHERE id=? AND agent=?", (extra,owner["id"])).fetchone():
-                return {"error":"shell_denied"}
-        target = shell_name(owner["id"],extra)
+    target, error = owned_shell(owner, request.get("instance"))
+    if error:
+        return error
     call = request.get("request")
     if not isinstance(call,dict) or call.get("op") != "run" or set(call)-{"op","command","title","timeout_seconds"}:
         return {"error":"invalid_command"}
@@ -424,6 +430,16 @@ def agent_operation(owner, request, client):
         return spawn(owner,request)
     if op == "shell":
         return run_shell(owner,request,client)
+    if op == "shell_sleep_policy":
+        if not set(request) <= {"op","instance","policy"}:
+            return {"error":"invalid_sleep_policy"}
+        policy = request.get("policy")
+        if "policy" in request and policy not in SLEEP_POLICIES:
+            return {"error":"invalid_sleep_policy"}
+        target, error = owned_shell(owner, request.get("instance"))
+        if error:
+            return error
+        return service(target, {"op":"sleep_policy", **({"policy":policy} if "policy" in request else {})})
     if op == "shell_create":
         title = request.get("title")
         if not isinstance(title,str) or not title.strip() or type(request.get("shared",True)) is not bool:

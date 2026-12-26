@@ -18,6 +18,10 @@ SCOPE = None
 STATE = {"state":"idle", "active":None, "partial":"", "activity":"", "inbox":0, "seen":0}
 TOKEN = None
 REV = 0
+WORK = 0
+SLEEP_REQUESTED = False
+CHECK_IDLE = threading.Event()
+ACTIVE_CHILD_STATES = ("running", "waiting", "creating")
 
 
 def save(path, value):
@@ -51,13 +55,67 @@ def report(state, **fields):
         return {"error":"manager_unavailable"}
 
 
+def active_children():
+    agents = result(service("agent-manager", {"op":"agents"}))
+    return [a for a in agents if a["relation"] == "child" and a["state"] in ACTIVE_CHILD_STATES]
+
+
 def subagents():
-    reply = service("agent-manager", {"op":"agents"})
-    if "error" in reply:
+    try:
+        states = [f'{a["id"]}{a["state"][0]}' for a in active_children()]
+    except RuntimeError:
         return ""
-    states = [f'{a["id"]}{a["state"][0]}' for a in reply["ok"]
-              if a["relation"] == "child" and a["state"] in ("running","waiting","creating")]
     return "Subagents: " + " ".join(states) if states else ""
+
+
+def work_done():
+    global WORK
+    with LOCK:
+        WORK -= 1
+    CHECK_IDLE.set()
+
+
+def start_background(target, *args):
+    global WORK
+
+    def work():
+        try:
+            target(*args)
+        finally:
+            work_done()
+
+    with LOCK:
+        WORK += 1
+        threading.Thread(target=work, daemon=True).start()
+
+
+def idle():
+    return SCOPE is not None and STATE["state"] == "idle" and not STATE["active"] and WORK == 0
+
+
+def check_idle():
+    global SLEEP_REQUESTED
+    with LOCK:
+        if not idle():
+            return True
+        revision = REV
+    try:
+        if active_children():
+            return False
+        with LOCK:
+            if not idle() or REV != revision:
+                return False
+            SLEEP_REQUESTED = True
+            SLEEP_REQUESTED = rpc("sleep").get("ok") is True
+            return SLEEP_REQUESTED
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def idle_loop():
+    while True:
+        CHECK_IDLE.clear()
+        CHECK_IDLE.wait(None if check_idle() else 5)
 
 
 def announce_scope(scope):
@@ -116,7 +174,7 @@ def start_locked(request_id=None):
     global TOKEN
     TOKEN = Cancellation()
     update(state="running", active=request_id or secrets.token_urlsafe(24), partial="", activity="思考中", waiting=None, question=None, error=None)
-    threading.Thread(target=run, args=(TOKEN,), daemon=True).start()
+    start_background(run, TOKEN)
 
 
 def waiting_ready():
@@ -327,9 +385,24 @@ def deliver(request):
 
 
 def handle(source, request, client=None):
-    global SCOPE, STATE
+    global SLEEP_REQUESTED, WORK
     if source["type"] != "agent-manager" or source["instance"] != "default":
         return {"error":"denied"}
+    with LOCK:
+        if SLEEP_REQUESTED:
+            reply = rpc("cancel_sleep")
+            if reply.get("ok") is not True:
+                return reply
+            SLEEP_REQUESTED = False
+        WORK += 1
+    try:
+        return handle_request(request, client)
+    finally:
+        work_done()
+
+
+def handle_request(request, client):
+    global SCOPE, STATE
     op = request.get("op")
     if op == "initialize":
         with LOCK:
@@ -386,7 +459,7 @@ def handle(source, request, client=None):
                 update(title_attempted=True)
             start_locked(generation)
         if first:
-            threading.Thread(target=suggest_title,args=(text,),daemon=True).start()
+            start_background(suggest_title, text)
         return {"ok":generation}
     if op == "watch" and client is not None:
         return watch(request, client)
@@ -423,5 +496,6 @@ if __name__ == "__main__":
         if STATE["state"] == "waiting":
             threading.Thread(target=waiting_ready, daemon=True).start()
         else:
-            threading.Thread(target=report,args=(STATE["state"],), daemon=True).start()
+            start_background(report, STATE["state"])
+    threading.Thread(target=idle_loop, daemon=True).start()
     serve(handle, pass_socket=True, concurrent=True)

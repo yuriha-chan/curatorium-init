@@ -116,8 +116,9 @@ def service(target, request, parent=None, *, on_frame=None, cancellation=None):
                 on_frame(response)
 
 
-def serve(handler, *, pass_socket=False, concurrent=False):
+def serve(handler, *, pass_socket=False, concurrent=False, after_request=None):
     def process(sock, reader, hello):
+        handled = False
         with sock, reader:
             try:
                 request = read(reader)
@@ -125,9 +126,12 @@ def serve(handler, *, pass_socket=False, concurrent=False):
                     reply = handler(hello["source"], request, sock) if pass_socket else handler(hello["source"], request)
                 except Exception:
                     reply = {"error": "operation_failed"}
+                handled = True
                 write(sock, reply)
             except (OSError, ValueError, RuntimeError):
                 pass
+        if handled and after_request is not None:
+            after_request()
 
     while True:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
