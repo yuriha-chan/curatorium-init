@@ -106,7 +106,7 @@ def handle(source, request, client=None):
     title = request.get("title", "シェルを実行")
     if not isinstance(title, str) or not title.strip():
         return {"error": "invalid_title"}
-    event = rpc("activity", title=title, state="start").get("ok")
+    event = rpc("activity", title=title, state="start", metadata={"command":command}).get("ok")
     try:
         outcome = execute(command, "/data", client, timeout_seconds=timeout)
         rpc("activity", title=title, state="error" if outcome["stopped"] or outcome["exit_code"] else "done", parent=event)

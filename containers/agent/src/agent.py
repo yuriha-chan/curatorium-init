@@ -170,11 +170,19 @@ def suggest_title(text):
         pass
 
 
-def start_locked(request_id=None):
+def response_title(text):
+    line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if not line:
+        return "対話に応答"
+    preview = line[:12] + ("…" if len(line) > 12 or "\n" in text.strip() else "")
+    return f"「{preview}」に応答"
+
+
+def start_locked(request_id=None, **fields):
     global TOKEN
     TOKEN = Cancellation()
-    update(state="running", active=request_id or secrets.token_urlsafe(24), partial="", activity="思考中", waiting=None, question=None, error=None)
-    start_background(run, TOKEN)
+    update(state="running", active=request_id or secrets.token_urlsafe(24), partial="", activity="思考中", waiting=None, question=None, error=None, **fields)
+    start_background(run, TOKEN, STATE.get("response_title", "対話に応答"), STATE.get("response_parent"))
 
 
 def waiting_ready():
@@ -202,14 +210,32 @@ def waiting_ready():
             start_locked(active)
 
 
-def run(token):
+def finish_response_event(parent, error):
+    if parent is None:
+        return
+    try:
+        rpc("activity", title="応答を中断" if error else "応答を完了",
+            state="error" if error else "done", parent=parent)
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+
+def run(token, title, response_parent):
     cid = SCOPE["id"]
-    parent = None
+    with LOCK:
+        parent = STATE.get("response_event")
     outcome = None
     error = None
     try:
         report("running")
-        parent = rpc("activity", title="対話への応答を作成", state="start").get("ok")
+        if parent is None:
+            start = rpc("activity", title=title, state="start", parent=response_parent)
+            if response_parent is not None and start.get("error") == "activity_invalid_parent":
+                start = rpc("activity", title=title, state="start")
+            parent = start.get("ok")
+            if parent is not None:
+                with LOCK:
+                    update(response_event=parent)
         prefs = conversation.preferences(cid)
         route = service("llm", {"op":"resolve_model","selection":prefs["selection"]}, parent=parent, cancellation=token)
         if "error" in route:
@@ -243,7 +269,9 @@ def run(token):
                                     cancellation=token, on_event=record,
                                     on_update=lambda mid,e:conversation.update_event(cid,mid,e),
                                     on_usage=lambda value:conversation.usage(cid,value),
-                                    extra_tools=agent_tools.TOOLS, dispatch=agent_tools.dispatch)
+                                    extra_tools=agent_tools.TOOLS,
+                                    dispatch=lambda name, args, event, cancellation: agent_tools.dispatch(
+                                        name, args, event, cancellation, response_event=parent))
             error = outcome.get("error")
     except Cancelled:
         error = "generation_cancelled"
@@ -275,12 +303,10 @@ def run(token):
                 start_locked(STATE["active"])
                 continuing = True
             else:
+                finish_response_event(parent, error)
                 update(state="failed" if error and error != "generation_cancelled" else "cancelled" if error else "idle",
-                       last_id=STATE["active"], result=result, active=None, activity="", partial="", waiting=None, question=None)
-    try:
-        rpc("activity", title="メッセージ待ち" if wait else "応答を完了" if not error else "応答を中断", state="error" if error else "done", parent=parent)
-    except (OSError, ValueError, RuntimeError):
-        pass
+                       last_id=STATE["active"], result=result, active=None, activity="", partial="", waiting=None, question=None,
+                       response_parent=None, response_event=None)
     if continuing:
         return
     if wait:
@@ -357,6 +383,7 @@ def deliver(request):
     if not isinstance(text,str) or kind not in ("message","question","answer","result","task","steer"):
         return {"error":"invalid_message"}
     with LOCK:
+        title = response_title(text)
         prefix = f"[{sender if sender is not None else 'user'} / {kind}]"
         if request.get("question_id"):
             prefix += f" question={request['question_id']}"
@@ -376,7 +403,8 @@ def deliver(request):
         completed = set(STATE.get("completed_children", []))
         if kind == "result" and type(sender) is int:
             completed.add(sender)
-        update(inbox=STATE["inbox"]+1, answers=answers,last_delivery=delivery_id,completed_children=sorted(completed))
+        update(inbox=STATE["inbox"]+1, answers=answers,last_delivery=delivery_id,completed_children=sorted(completed),
+               response_title=title, **({"response_parent":request.get("response_parent")} if kind == "task" else {}))
         if not STATE["active"] and kind in ("task","steer","message","question"):
             start_locked()
             return {"ok":True}
@@ -457,7 +485,7 @@ def handle_request(request, client):
                 e.get("role") in ("user","assistant") for e in existing)
             if first:
                 update(title_attempted=True)
-            start_locked(generation)
+            start_locked(generation, response_title=response_title(text), response_parent=None)
         if first:
             start_background(suggest_title, text)
         return {"ok":generation}
@@ -473,8 +501,9 @@ def handle_request(request, client):
                 TOKEN.cancel()
                 return {"ok":True}
             conversation.append(cid, {"role":"error","content":"generation_cancelled"})
+            finish_response_event(STATE.get("response_event"), "generation_cancelled")
             update(state="cancelled", last_id=STATE["active"], result={"error":"generation_cancelled"},
-                   active=None, waiting=None, question=None, activity="", partial="")
+                   active=None, waiting=None, question=None, activity="", partial="", response_parent=None, response_event=None)
         report("cancelled", result={"error":"generation_cancelled"})
         return {"ok":True}
     return {"error":"unknown_operation"}
@@ -492,7 +521,9 @@ if __name__ == "__main__":
                 if STATE.get("partial"):
                     conversation.append(SCOPE["id"], {"role":"assistant","content":STATE["partial"]})
                 conversation.append(SCOPE["id"], {"role":"error","content":"generation_interrupted"})
-                update(state="failed",last_id=STATE["active"],result={"error":"generation_interrupted"}, active=None,activity="",partial="")
+                finish_response_event(STATE.get("response_event"), "generation_interrupted")
+                update(state="failed",last_id=STATE["active"],result={"error":"generation_interrupted"},
+                       active=None, activity="", partial="", response_parent=None, response_event=None)
         if STATE["state"] == "waiting":
             threading.Thread(target=waiting_ready, daemon=True).start()
         else:

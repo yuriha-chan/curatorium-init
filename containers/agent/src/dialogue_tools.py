@@ -110,7 +110,7 @@ CONFIGURATION_SECTIONS = ("epoch","head","runtimes","hooks","instance_access","i
 TOOLS = [
     {"name": "compression_instructions", "description": "Get context compression guidance for the active model and API. Call before rewriting context.txt or compacting history.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name":"widget_spec","description":"Read the widget component and isolated WebAssembly ABI specification. If next_offset is returned, call again with that offset to read the remaining text.","parameters":{"type":"object","properties":{"offset":{"type":"integer","minimum":0}},"additionalProperties":False}},
-    {"name": "shell", "description": "Run a POSIX shell command in the isolated shell container, with persistent /data. Use it to design and test scripts, not to install or manage containers. Provide a task-specific title for the user-visible execution event. Set timeout_seconds when the command requires a different execution deadline; omit it to use the shell service default.",
+    {"name": "shell", "description": "Run a POSIX shell command in the isolated shell container, with persistent /data. Use it to design and test scripts, not to install or manage containers. Provide a task-specific title for the user-visible execution event. Command text is recorded in execution history; never include credentials in it. Set timeout_seconds when the command requires a different execution deadline; omit it to use the shell service default.",
      "parameters": {"type": "object", "properties": {"command": {"type": "string"},
                     "instance": {"type": "string", "description": "Optional additional shell handle allocated to this agent; omission uses its dedicated shell."},
                     "title": {"type": "string", "description": "User-facing description of what this shell command does, in the user's language; do not include commands, output, or secrets."},
@@ -419,12 +419,19 @@ def dialogue_turn(read_inputs, route, context, parent, *, session=None, effort=N
                 cancellation.check()
             tool, args = call["name"], call["arguments"]
             titles = {"compression_instructions": "コンテキストの圧縮手順を確認", "configuration_list": "構成の一覧を取得", "configuration_get": "構成を取得", "shell": "隔離されたシェルで実行", "definition": "コンテナ定義を取得",
-                      "propose": "構成変更を提案", "proposal_review": "提案レビューを確認", "service": "接続済みサービスを利用",
+                      "propose": "構成変更を提案", "proposal_review": "提案レビューを確認", "service": "サービスを呼び出す", "spawn_agent": "子エージェントに作業を依頼",
                       "instantiate": "インスタンスを生成", "destroy_instance": "インスタンスを削除", "remote_fetch":"配信リポジトリを取得", "remote_propose":"配信構成の統合を提案", "merge_proposal":"統合候補を作成", "remote_files":"配信定義を確認", "thread_comment":"提案にコメント", "remotes":"登録済み配信元を確認"}
             title = titles.get(tool, "ツール要求")
             if tool in ("shell", "propose") and isinstance(args.get("title"), str) and args["title"].strip():
                 title = args["title"]
-            started = rpc("activity", title=title, state="start", parent=parent).get("ok")
+            if tool == "service" and isinstance(args.get("to"), str):
+                request = args.get("request")
+                operation = request.get("op") if isinstance(request, dict) else None
+                title = f"{args['to']} を呼び出す"
+                if isinstance(operation, str) and operation:
+                    title += f": {operation}"
+            detail = {"metadata": {"command": args["command"]}} if tool == "shell" and isinstance(args.get("command"), str) else {}
+            started = rpc("activity", title=title, state="start", parent=parent, **detail).get("ok")
             if emit:
                 emit({"event": "activity", "title": f"実行中（{title}）"})
             try:

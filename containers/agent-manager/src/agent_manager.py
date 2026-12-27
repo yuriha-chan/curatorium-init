@@ -4,6 +4,7 @@ import re
 import sqlite3
 import threading
 import time
+from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -124,9 +125,11 @@ def prepare_project(name):
     workspace.initialize_file(f"project/{name}/context/AGENTS.md",b"")
 
 
-def provision(cid):
+def provision(cid, registration=None):
     with LOCK:
         if cid in CREATING:
+            if registration is not None:
+                registration.set_result(False)
             return
         CREATING.add(cid)
     try:
@@ -154,6 +157,8 @@ def provision(cid):
                 raise ValueError("instance_subtype_conflict")
             elif current.get("workspace_allocation") != row["mounts"]:
                 raise ValueError("instance_allocation_conflict")
+        if registration is not None:
+            registration.set_result(True)
         # Runtime reconciles asynchronously; do not connect to a failed container.
         while True:
             status = result(rpc("design_context"))["runtime"]
@@ -190,6 +195,8 @@ def provision(cid):
         if failed and failed["parent"] is not None:
             deliver(failed["parent"],cid,"result","agent_creation_failed")
     finally:
+        if registration is not None and not registration.done():
+            registration.set_result(False)
         with LOCK:
             CREATING.discard(cid)
 
@@ -204,7 +211,7 @@ def distribution_merge_task(name, prepared):
     )
 
 
-def create(*, title=None, parent=None, project=None, share=False, context=None, files=None, task=None, selection=None, effort=None, events=None, fork_source=None, subtype=None, shell_subtype=None, distribution_merge=None):
+def create(*, title=None, parent=None, project=None, share=False, context=None, files=None, task=None, selection=None, effort=None, events=None, fork_source=None, subtype=None, shell_subtype=None, distribution_merge=None, await_registration=False):
     for value in (subtype, shell_subtype):
         if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", value)):
             raise ValueError("invalid_subtype")
@@ -249,6 +256,12 @@ def create(*, title=None, parent=None, project=None, share=False, context=None, 
                    (title or f"会話 {cid}",json.dumps(mounts),json.dumps(setup,ensure_ascii=False),cid))
         if task:
             db.execute("INSERT INTO mailbox(target,message) VALUES(?,?)",(cid,json.dumps({"sender":parent["id"] if parent else None,"kind":"task","text":task},ensure_ascii=False)))
+    if await_registration:
+        registration = Future()
+        threading.Thread(target=provision,args=(cid,registration),daemon=True).start()
+        if not registration.result():
+            return {"error":"agent_creation_failed"}
+        return {"ok":{"id":cid,"target":agent_name(cid)}}
     threading.Thread(target=provision,args=(cid,),daemon=True).start()
     return {"ok":cid}
 
@@ -318,8 +331,8 @@ def answer(target, sender, question_id, text):
 
 
 def spawn(owner, request):
-    if not isinstance(request.get("task"),str) or not request["task"].strip() or not isinstance(request.get("title"),str):
-        return {"error":"invalid_task"}
+    if not isinstance(request.get("title"),str):
+        return {"error":"invalid_title"}
     context = request.get("context")
     if "context_file" in request:
         if context is not None:
@@ -353,8 +366,9 @@ def spawn(owner, request):
     else:
         prefs = result(service(agent_name(owner["id"]),{"op":"history"}))
     return create(title=request["title"],parent=owner,project=owner["project"],share=request.get("share_workspace",False),
-                  context=context,files=files,task=request["task"],selection=request.get("selection",prefs["selection"]),
-                  effort=request.get("effort",prefs["effort"]),events=events,fork_source=fork_source,subtype=request.get("subtype"),shell_subtype=request.get("shell_subtype"))
+                  context=context,files=files,selection=request.get("selection",prefs["selection"]),
+                  effort=request.get("effort",prefs["effort"]),events=events,fork_source=fork_source,subtype=request.get("subtype"),shell_subtype=request.get("shell_subtype"),
+                  await_registration=True)
 
 
 def copy_files(source,target):
@@ -428,6 +442,14 @@ def agent_operation(owner, request, client):
         return {"ok":listing(owner)}
     if op == "spawn_agent":
         return spawn(owner,request)
+    if op == "assign_task":
+        child = get_agent(request.get("to"))
+        if child is None or child["parent"] != owner["id"]:
+            return {"error":"agent_access_denied"}
+        event, text = request.get("response_parent"), request.get("text")
+        if (event is not None and (type(event) is not int or event <= 0)) or not isinstance(text,str) or not text.strip():
+            return {"error":"invalid_task"}
+        return deliver(child["id"],owner["id"],"task",text,response_parent=event)
     if op == "shell":
         return run_shell(owner,request,client)
     if op == "shell_sleep_policy":

@@ -1,4 +1,4 @@
-from sdk import service
+from sdk import rpc, service
 
 def tool(name, description, properties, required=()):
     return {"name":name, "description":description, "parameters":{"type":"object","properties":properties,"required":list(required),"additionalProperties":False}}
@@ -20,7 +20,7 @@ TOOLS = [
     tool("shell_sleep_policy","Get or set an owned shell’s sleep policy: idle (default; sleep after a grace period), keep_awake (stay running), or immediate (skip the grace period). The shell applies its policy after handling a request. Sleeping stops detached processes.",{"policy":{"type":"string","enum":["keep_awake","idle","immediate"],"description":"Sleep policy to store in the shell; omit to read the current policy."},"instance":{"type":"string","description":"Optional additional shell handle allocated to this agent; omission uses its dedicated shell."}}),
 ]
 
-def dispatch(name, args, parent, cancellation):
+def dispatch(name, args, parent, cancellation, *, response_event=None):
     schema = next((t["parameters"] for t in TOOLS if t["name"] == name),None)
     if schema is None or not isinstance(args,dict) or set(args)-set(schema["properties"]) or not set(schema["required"]) <= set(args):
         return {"error":"invalid_tool_arguments"}
@@ -35,4 +35,20 @@ def dispatch(name, args, parent, cancellation):
             if not set(ids) <= {a["id"] for a in children["ok"] if a["relation"] == "child"}:
                 return {"error":"invalid_wait"}
         return {"ok":{"wait":{"agents":ids or [], "kind":"children" if ids else "message"}}}
-    return service("agent-manager", {**args,"op":name}, parent=parent, cancellation=cancellation)
+    request = {**args, "op":name}
+    if name != "spawn_agent":
+        return service("agent-manager", request, parent=parent, cancellation=cancellation)
+    task = request.pop("task")
+    if not isinstance(task,str) or not task.strip():
+        return {"error":"invalid_task"}
+    prepared = service("agent-manager", request, parent=parent, cancellation=cancellation)
+    if "error" in prepared:
+        return prepared
+    child = prepared["ok"]
+    if response_event is not None:
+        allowed = rpc("activity_allow_child", parent=response_event, to=child["target"])
+        if "error" in allowed:
+            return allowed
+    assigned = service("agent-manager", {"op":"assign_task", "to":child["id"], "text":task,
+                       "response_parent":response_event}, parent=parent, cancellation=cancellation)
+    return assigned if "error" in assigned else {"ok":child["id"]}
