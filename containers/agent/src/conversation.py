@@ -32,6 +32,12 @@ def context_path(cid):
     return f"conversation/{cid}/context/context.txt"
 
 
+def opening_message(cid):
+    return {"role": "user", "kind": "conversation",
+            "content": json.dumps({"conversation": cid, "context_file": "/shared/" + context_path(cid)},
+                                  ensure_ascii=False, sort_keys=True)}
+
+
 def create(cid=None, *, initial=None, events=()):
     with database() as db:
         if cid is None:
@@ -44,6 +50,7 @@ def create(cid=None, *, initial=None, events=()):
             db.execute("INSERT INTO messages VALUES(?,?,?)", (cid, mid, json.dumps(record, ensure_ascii=False)))
         if events:
             db.execute("UPDATE conversations SET next_id=? WHERE id=?", (max(e["id"] for e in events)+1, cid))
+    append(cid, opening_message(cid))
     if initial is not None:
         workspace.write_file(context_path(cid), initial.encode())
     return cid
@@ -52,7 +59,7 @@ def create(cid=None, *, initial=None, events=()):
 def list_conversations():
     with database() as db:
         return [{"id": cid, "title": json.loads(event)["content"] if event else ""}
-                for cid, event in db.execute("""SELECT c.id, (SELECT m.event FROM messages m WHERE m.conversation=c.id AND json_extract(m.event,'$.role')='user' ORDER BY m.id LIMIT 1) FROM conversations c ORDER BY c.id DESC""")]
+                for cid, event in db.execute("""SELECT c.id, (SELECT m.event FROM messages m WHERE m.conversation=c.id AND json_extract(m.event,'$.role')='user' AND json_extract(m.event,'$.kind') IS NOT 'conversation' ORDER BY m.id LIMIT 1) FROM conversations c ORDER BY c.id DESC""")]
 
 
 def preferences(cid):
@@ -106,6 +113,8 @@ def tool_output_message(mid, output_order):
 
 
 def display_message(event):
+    if event.get("kind") == "conversation":
+        return None
     if "tool_batch" in event:
         return tool_output_message(event["id"], event.get("output_order", []))
     if event.get("role") in ("user", "assistant", "error"):
@@ -368,6 +377,7 @@ def context_request(cid, route, prompt, running_subagents=None, *, tools=None, e
     if last_open is None:
         raise ValueError("missing_open_message_range")
     events = history(cid)
+    opening = next((event for event in events if event.get("kind") == "conversation"), None)
     prefs = preferences(cid)
     caps = route.get("capabilities", {})
     items, instructions = [], []
@@ -377,8 +387,9 @@ def context_request(cid, route, prompt, running_subagents=None, *, tools=None, e
         items.extend(values)
         prefix.add(values)
 
+    header = opening["content"] if opening else opening_message(cid)["content"]
     add([{"role": "system", "content": prompt},
-         {"role": "user", "content": json.dumps({"conversation": cid, "context_file": "/shared/" + context_path(cid)}, ensure_ascii=False, sort_keys=True)}])
+         {"role": "user", "content": header}])
     for index, line in enumerate(directives):
         role = "user"
         explicit = False
@@ -393,6 +404,8 @@ def context_request(cid, route, prompt, running_subagents=None, *, tools=None, e
             if last is not None and last < first:
                 raise ValueError("invalid_context_definition")
             for event in events:
+                if event is opening:
+                    continue
                 if event["id"] >= first and (last is None or event["id"] <= last):
                     add(message_items(event, route, prefix.digest()))
             continue

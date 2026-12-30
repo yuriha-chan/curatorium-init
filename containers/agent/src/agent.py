@@ -482,7 +482,7 @@ def handle_request(request, client):
             conversation.configure(cid,selection,effort)
             conversation.append(cid,{"role":"user","content":text})
             first = not STATE.get("title_attempted") and not any(
-                e.get("role") in ("user","assistant") for e in existing)
+                e.get("role") in ("user","assistant") and e.get("kind") != "conversation" for e in existing)
             if first:
                 update(title_attempted=True)
             start_locked(generation, response_title=response_title(text), response_parent=None)
