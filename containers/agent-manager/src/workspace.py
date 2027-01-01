@@ -1,4 +1,3 @@
-import base64
 import json
 import os
 import secrets
@@ -80,6 +79,14 @@ def initialize_file(path, contents):
             stream.write(contents)
 
 
+def entry_metadata(name, info):
+    if stat.S_ISDIR(info.st_mode):
+        return {"name": name, "directory": True, "modified": int(info.st_mtime)}
+    if stat.S_ISREG(info.st_mode):
+        return {"name": name, "directory": False, "size": info.st_size, "modified": int(info.st_mtime)}
+    return None
+
+
 def list_files(path):
     with directory(path) as fd:
         entries = []
@@ -88,10 +95,9 @@ def list_files(path):
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
                 continue
-            if stat.S_ISDIR(info.st_mode):
-                entries.append({"name": name, "directory": True})
-            elif stat.S_ISREG(info.st_mode):
-                entries.append({"name": name, "directory": False, "size": info.st_size})
+            entry = entry_metadata(name, info)
+            if entry is not None:
+                entries.append(entry)
         return entries
 
 
@@ -135,18 +141,3 @@ def materialize_changes(changes):
                 raise ValueError("invalid_build_context")
             for name,path in sources.items():
                 change["manifest"]["build"]["context"][name] = read_file(path).decode("utf-8")
-
-
-def operation(request):
-    path = request.get("path", "")
-    try:
-        if request["op"] == "workspace_list":
-            return {"ok": list_files(path)}
-        if request["op"] == "workspace_get":
-            return {"ok": {"name": file_path(path)[1], "data": base64.b64encode(read_file(path)).decode("ascii")}}
-        if request["op"] == "workspace_put":
-            write_file(path, base64.b64decode(request["data"], validate=True))
-            return {"ok": True}
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        return {"error": "workspace_operation_failed", "detail": str(exc)}
-    return {"error": "unknown_operation"}
